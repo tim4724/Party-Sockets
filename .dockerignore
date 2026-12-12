@@ -6,3 +6,5 @@ fly.toml
 .dockerignore
 .gitignore
 README.md
+
+target

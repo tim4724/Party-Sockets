@@ -1,0 +1,407 @@
+import { expect, test } from "bun:test";
+import { version } from "../package.json";
+import { start } from "./relay";
+
+type Relay = Awaited<ReturnType<typeof start>>;
+
+async function create(relay: Relay, maxClients = 4, template?: string) {
+  const host = await relay.connect();
+  host.send({ type: "create", clientId: "host", maxClients, url: template });
+  const created = await host.next();
+  expect(created.room).toMatch(/^[1-9A-HJ-NP-Za-km-z]{6}$/);
+  const room: string = created.room;
+  const url = template?.replaceAll("{room}", room).replaceAll("{instance}", "relay-1");
+  const extra = url ? { url } : {};
+  expect(created).toEqual({ type: "created", room, instance: "relay-1", region: "fra", index: 0, ...extra });
+
+  async function join(clientId: string, index: number, peers: number[]) {
+    const client = await relay.connect(`/${room}?instance=relay-1`);
+    client.send({ type: "join", room, clientId });
+    await client.receive({ type: "joined", room, index, peers, ...extra });
+    return client;
+  }
+  return { host, room, join };
+}
+
+test("host can reclaim slot zero during the grace period", async () => {
+  const relay = await start();
+  const { host, join } = await create(relay);
+  const guest = await join("guest", 1, [0]);
+  await host.receive({ type: "peer_joined", index: 1 });
+  host.send({ type: "set_state", data: { round: 7 } });
+  await guest.receive({ type: "state", data: { round: 7 } });
+  host.ws.close();
+  await guest.receive({ type: "peer_left", index: 0 });
+  const back = await join("host", 0, [1]);
+  await back.receive({ type: "state", data: { round: 7 } });
+  await guest.receive({ type: "peer_joined", index: 0 });
+  back.send({ type: "close_room" });
+  await guest.closed(4001, "room closed");
+  await back.closed(4001, "room closed");
+});
+
+test.skipIf(process.env.CONTRACT_SLOW !== "1")("hostless room expires after two minutes", async () => {
+  const relay = await start();
+  const { host, room, join } = await create(relay);
+  const guest = await join("guest", 1, [0]);
+  await host.receive({ type: "peer_joined", index: 1 });
+  const left = Date.now();
+  host.ws.close();
+  await guest.receive({ type: "peer_left", index: 0 });
+  await guest.closed(4001, "room closed");
+  expect(Date.now() - left).toBeGreaterThanOrEqual(119_000);
+  expect((await relay.get(`/room/${room}`)).status).toBe(404);
+}, 130_000);
+
+test("room lookup, controller URL, live counts and final disconnect", async () => {
+  const relay = await start();
+  const health = await relay.get("/health?instance=elsewhere");
+  expect(health.status).toBe(200);
+  expect(health.headers.get("access-control-allow-origin")).toBe("*");
+  const { host, room, join } = await create(relay, 2, "https://play.example/{room}?i={instance}&r={room}");
+  const guest = await join("guest", 1, [0]);
+  await host.receive({ type: "peer_joined", index: 1 });
+  const info = await relay.get(`/room/${room}`);
+  expect(info.status).toBe(200);
+  expect(info.headers.get("x-instance-id")).toBe("relay-1");
+  expect(info.headers.get("access-control-allow-origin")).toBe("*");
+  expect(await info.json()).toEqual({
+    clients: 2, maxClients: 2, origin: "https://game.example",
+    url: `https://play.example/${room}?i=relay-1&r=${room}`,
+  });
+  const summary = await relay.get("/");
+  expect(await summary.text()).toBe("rooms: 1\nclients: 2\n");
+
+  guest.ws.close();
+  await host.receive({ type: "peer_left", index: 1 });
+  const remaining = await relay.get(`/room/${room}`);
+  expect(await remaining.json()).toMatchObject({ clients: 1 });
+  host.ws.close();
+  // Closing a socket and querying over HTTP are independent connections.
+  let response = await relay.get(`/room/${room}`);
+  for (let i = 0; i < 50 && response.status === 200; i++) {
+    await Bun.sleep(10);
+    response = await relay.get(`/room/${room}`);
+  }
+  expect(response.status).toBe(404);
+  expect(await response.json()).toEqual({ error: "Room not found" });
+});
+
+test("malformed requests return errors and leave the socket usable", async () => {
+  const relay = await start();
+  const client = await relay.connect();
+  client.ws.send("{");
+  await client.error("Invalid JSON");
+  for (const raw of ["null", "[]", "false", "{}", '{"type":7}']) {
+    client.ws.send(raw);
+    await client.error("Expected an object with a string type");
+  }
+  client.send({ type: "unknown" });
+  await client.error("Unknown message type");
+  for (const type of ["send", "set_state", "close_room"]) {
+    client.send({ type, data: "test" });
+    await client.error("Not in a room");
+  }
+  for (const type of ["create", "join"]) {
+    client.send({ type, clientId: "" });
+    await client.error("clientId is required");
+  }
+  client.send({ type: "join", clientId: "a" });
+  await client.error("room is required");
+  client.send({ type: "join", clientId: "a", room: "ABCDEF" });
+  await client.error("Room not found");
+  for (const maxClients of [undefined, null, "2", 0, -1, 1.5, 2 ** 53]) {
+    client.send({ type: "create", clientId: "a", maxClients });
+    await client.error("maxClients must be a positive safe integer");
+  }
+  client.send({ type: "create", clientId: "a", maxClients: Number.MAX_SAFE_INTEGER });
+  const created = await client.next();
+  expect(created.type).toBe("created");
+  const info = await relay.get(`/room/${created.room}`);
+  expect(await info.json()).toEqual({
+    clients: 1, maxClients: Number.MAX_SAFE_INTEGER, origin: "https://game.example",
+  });
+  for (const type of ["create", "join"]) {
+    client.send({ type, clientId: "b", room: created.room, maxClients: 2 });
+    await client.error("Already in a room");
+  }
+});
+
+test("controller template validation and 512-byte UTF-8 limit", async () => {
+  const relay = await start();
+  const client = await relay.connect();
+  const prefix = "https://example.com/";
+  const limit = prefix + "é".repeat((512 - prefix.length) / 2);
+  const cases = [
+    [123, "url must be a string"],
+    ["/relative", "url is not a valid URL"],
+    ["http://example.com", "url must be an https URL"],
+    [prefix + "{unknown}", "Unknown url placeholder: {unknown}"],
+    [prefix + "{room", "url has an unmatched placeholder brace"],
+    [prefix + "a\tb", "url must not contain spaces or control characters"],
+    [prefix + "a b", "url must not contain spaces or control characters"],
+    [limit + "a", "url too large"],
+  ] as const;
+  for (const [url, error] of cases) {
+    client.send({ type: "create", clientId: "host", maxClients: 2, url });
+    await client.error(error);
+  }
+  client.send({ type: "create", clientId: "host", maxClients: 2, url: limit });
+  expect(await client.next()).toMatchObject({ type: "created", url: limit });
+});
+
+test("broadcast excludes sender and other rooms, targeted messages stay private", async () => {
+  const relay = await start();
+  const { host, join } = await create(relay);
+  const other = await create(relay);
+  const a = await join("a", 1, [0]);
+  await host.receive({ type: "peer_joined", index: 1 });
+  const b = await join("b", 2, [0, 1]);
+  await host.receive({ type: "peer_joined", index: 2 });
+  await a.receive({ type: "peer_joined", index: 2 });
+
+  const data = { move: ["←", null, 2.5, true] };
+  a.send({ type: "send", data });
+  await host.receive({ type: "message", from: 1, data });
+  await b.receive({ type: "message", from: 1, data });
+  b.send({ type: "send", to: 1, data: false });
+  await a.receive({ type: "message", from: 2, data: false });
+
+  // Request a known response on each socket to expose any extra frames
+  // without guessing how long a quiet socket should take.
+  for (const client of [host, a, b, other.host]) {
+    for (const to of [99, -1, "1", 1.5, null]) {
+      client.send({ type: "send", to, data: null });
+      await client.error("Target peer not found");
+    }
+  }
+});
+
+test("in-room envelope errors, ordered bursts and long text frames", async () => {
+  const relay = await start();
+  const { host, join } = await create(relay);
+  const guest = await join("guest", 1, [0]);
+  await host.receive({ type: "peer_joined", index: 1 });
+  host.ws.send('["send",0,"wrong envelope"]');
+  await host.error("Expected an object with a string type");
+  host.ws.send('{"type":"send","data":{"broken":}}');
+  await host.error("Invalid JSON");
+  for (let n = 0; n < 128; n++) host.send({ type: "send", data: n });
+  for (let n = 0; n < 128; n++) await guest.receive({ type: "message", from: 0, data: n });
+  for (const data of ["é".repeat(90), "x".repeat(70_000), null]) {
+    host.send({ type: "send", to: 1, data });
+    await guest.receive({ type: "message", from: 0, data });
+  }
+  // The target may be any JSON number that evaluates to a safe integer.
+  for (const to of ["1", "1.0", "1e0"]) {
+    host.ws.send(`{"type":"send","to":${to},"data":"line\\n\\\"quoted\\\""}`);
+    await guest.receive({ type: "message", from: 0, data: 'line\n"quoted"' });
+  }
+  host.send({ type: "send", to: 1 });
+  await guest.receive({ type: "message", from: 0 });
+});
+
+test("replacing a live connection at capacity keeps the slot and suppresses peer churn", async () => {
+  const relay = await start();
+  const { host, room, join } = await create(relay, 2, "https://example.org/{room}");
+  const old = await join("a", 1, [0]);
+  await host.receive({ type: "peer_joined", index: 1 });
+  host.send({ type: "set_state", data: { round: 2 } });
+  await old.receive({ type: "state", data: { round: 2 } });
+  const replacement = await join("a", 1, [0]);
+  await old.closed(4000, "replaced");
+  await replacement.receive({ type: "state", data: { round: 2 } });
+  replacement.send({ type: "send", to: 0, data: "back" });
+  await host.receive({ type: "message", from: 1, data: "back" });
+  host.send({ type: "send", to: 1, data: "ack" });
+  await replacement.receive({ type: "message", from: 0, data: "ack" });
+  const info = await relay.get(`/room/${room}`);
+  expect(await info.json()).toMatchObject({ clients: 2 });
+});
+
+test("concurrent joins for the last slot admit exactly one guest", async () => {
+  const relay = await start();
+  const { host, room } = await create(relay, 2);
+  const clients = await Promise.all(Array.from({ length: 8 }, () => relay.connect()));
+  clients.forEach((client, i) => client.send({ type: "join", room, clientId: String(i) }));
+  const replies = await Promise.all(clients.map(client => client.next()));
+  const winners = replies.filter(reply => reply.type === "joined");
+  expect(winners).toEqual([{ type: "joined", room, index: 1, peers: [0] }]);
+  for (const reply of replies) {
+    if (reply.type !== "joined") expect(reply).toEqual({ type: "error", message: "Room is full" });
+  }
+  await host.receive({ type: "peer_joined", index: 1 });
+  clients[replies.indexOf(winners[0])].ws.close();
+  await host.receive({ type: "peer_left", index: 1 });
+});
+
+test("capacity counts live clients and disconnected slots keep their identities", async () => {
+  const relay = await start();
+  const { host, room, join } = await create(relay, 2);
+  const first = await join("first", 1, [0]);
+  await host.receive({ type: "peer_joined", index: 1 });
+  first.ws.close();
+  await host.receive({ type: "peer_left", index: 1 });
+  host.send({ type: "send", to: 1, data: "gone" });
+  await host.error("Target peer not found");
+  const second = await join("second", 2, [0]);
+  await host.receive({ type: "peer_joined", index: 2 });
+  const back = await relay.connect();
+  back.send({ type: "join", room, clientId: "first" });
+  await back.error("Room is full");
+  second.ws.close();
+  await host.receive({ type: "peer_left", index: 2 });
+  back.send({ type: "join", room, clientId: "first" });
+  await back.receive({ type: "joined", room, index: 1, peers: [0] });
+  await host.receive({ type: "peer_joined", index: 1 });
+});
+
+test("only the host can update or close a room, null replaces and replays the snapshot", async () => {
+  const relay = await start();
+  const { host, room, join } = await create(relay);
+  const guest = await join("a", 1, [0]);
+  await host.receive({ type: "peer_joined", index: 1 });
+  guest.send({ type: "set_state", data: "invalid" });
+  await guest.error("Only the host can set state");
+  guest.send({ type: "close_room" });
+  await guest.error("Only the host can close the room");
+  for (const data of [{ round: 1 }, null]) {
+    host.send({ type: "set_state", data });
+    await guest.receive({ type: "state", data });
+  }
+  const late = await join("b", 2, [0, 1]);
+  await late.receive({ type: "state", data: null });
+  await host.receive({ type: "peer_joined", index: 2 });
+  await guest.receive({ type: "peer_joined", index: 2 });
+  host.send({ type: "close_room" });
+  for (const client of [host, guest, late]) await client.closed(4001, "room closed");
+  expect((await relay.get(`/room/${room}`)).status).toBe(404);
+  const stale = await relay.connect();
+  stale.send({ type: "join", clientId: "a", room });
+  await stale.error("Room not found");
+});
+
+test("16 KiB includes serialized UTF-8 quotes and failed updates preserve retained state", async () => {
+  const relay = await start();
+  const { host, join } = await create(relay);
+  const data = "é".repeat(8191);
+  host.send({ type: "set_state", data });
+  host.send({ type: "set_state", data: data + "a" });
+  await host.error("State too large");
+  host.send({ type: "set_state" });
+  await host.error("State data is required");
+  const guest = await join("guest", 1, [0]);
+  await guest.receive({ type: "state", data });
+});
+
+test("snapshot size follows JSON serialization and unusual valid payloads replay", async () => {
+  const relay = await start();
+  const { host, join } = await create(relay);
+  const guest = await join("guest", 1, [0]);
+  await host.receive({ type: "peer_joined", index: 1 });
+  const deep = "[".repeat(200) + "0" + "]".repeat(200);
+  for (const raw of [
+    '{"b":1,"a":2.0,"c":1e2}',
+    "[" + "1.0,".repeat(5000) + "0]",
+    '"\\ud800"',
+    deep,
+  ]) {
+    host.ws.send(`{"type":"set_state","data":${raw}}`);
+    const state = await guest.next();
+    expect(state.type).toBe("state");
+    expect(JSON.stringify(state.data)).toBe(JSON.stringify(JSON.parse(raw)));
+  }
+  // 1e20 expands to 21 digits in JSON.stringify, exceeding 16 KiB here.
+  host.ws.send('{"type":"set_state","data":[' + "1e20,".repeat(800) + "0]}");
+  await host.error("State too large");
+  const late = await join("late", 2, [0, 1]);
+  expect(JSON.stringify((await late.next()).data)).toBe(deep);
+});
+
+test("Prometheus live gauges fall on close while per-origin counters persist", async () => {
+  const relay = await start();
+  const { host, join } = await create(relay);
+  const guest = await join("guest", 1, [0]);
+  await host.receive({ type: "peer_joined", index: 1 });
+
+  async function checkMetrics(active: boolean) {
+    const response = await relay.get("/metrics");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("text/plain");
+    const lines = (await response.text()).split("\n");
+    function sample(name: string, value: number, byOrigin = false) {
+      const line = lines.find(s => s.startsWith(`party_sockets_${name}{`) &&
+        (!byOrigin || s.includes('origin="https://game.example"')));
+      expect(line).toContain('instance="relay-1"');
+      expect(line).toContain('region="FRA"');
+      expect(line).toContain(`version="${version}"`);
+      expect(Number(line!.split("} ")[1])).toBe(value);
+    }
+    sample("clients", active ? 2 : 0);
+    sample("rooms", active ? 1 : 0);
+    sample("clients_by_origin", active ? 2 : 0, true);
+    sample("rooms_by_origin", active ? 1 : 0, true);
+    sample("connections_total", 2, true);
+    sample("rooms_created_total", 1, true);
+  }
+  await checkMetrics(true);
+  host.send({ type: "close_room" });
+  await host.closed(4001, "room closed");
+  await guest.closed(4001, "room closed");
+  await checkMetrics(false);
+});
+
+test("Fly routes room codes and pins without replay loops", async () => {
+  const relay = await start({ FLY_APP_NAME: "contract-test", DASHBOARD_URL: "https://dashboard.example/" });
+  const { room } = await create(relay);
+  // Fixed protocol vectors independent of either implementation's region table.
+  const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  const packed = [...room].reduce((n, c) => n * 58 + alphabet.indexOf(c), 0);
+  expect(Math.floor(packed / 2 ** 30)).toBe(6); // fra
+  const remote = "E64fHZ"; // iad, region index 8, body 0
+  for (const path of [`/${remote}`, `/room/${remote}`]) {
+    const replay = await relay.get(path);
+    expect(replay.status).toBe(409);
+    expect(replay.headers.get("fly-replay")).toBe("region=iad;timeout=5s;fallback=force_self");
+  }
+  const pin = await relay.get(`/${remote}?instance=other`);
+  expect(pin.status).toBe(409);
+  expect(pin.headers.get("fly-replay")).toBe("instance=other;timeout=5s;fallback=force_self");
+  const fallback = { "fly-replay-src": "instance=other" };
+  const clean = await relay.get("/health?instance=other&keep=yes", fallback);
+  expect(clean.status).toBe(302);
+  expect(clean.headers.get("location")).toBe("/health?keep=yes");
+  const miss = await relay.get(`/room/${remote}`, { "fly-replay-src": "region=iad" });
+  expect(miss.status).toBe(404);
+  expect(miss.headers.has("fly-replay")).toBe(false);
+  const dashboard = await relay.get("/");
+  expect(dashboard.status).toBe(302);
+  expect(dashboard.headers.get("location")).toBe("https://dashboard.example/");
+});
+
+test("SIGTERM rejects new games, supports active rooms and exits cleanly when empty", async () => {
+  const relay = await start();
+  const { host, join } = await create(relay);
+  relay.proc.kill("SIGTERM");
+  // Signal delivery races the first request. Close any room created before
+  // the relay received SIGTERM so it cannot keep the process alive.
+  for (let attempt = 0; ; attempt++) {
+    const probe = await relay.connect();
+    probe.send({ type: "create", clientId: "probe", maxClients: 1 });
+    const reply = await probe.next();
+    if (reply.type !== "created" || attempt >= 10) {
+      expect(reply).toEqual({ type: "error", message: "Server draining" });
+      break;
+    }
+    probe.ws.close();
+    await Bun.sleep(10);
+  }
+  const guest = await join("guest", 1, [0]);
+  await host.receive({ type: "peer_joined", index: 1 });
+  guest.send({ type: "send", data: "still here" });
+  await host.receive({ type: "message", from: 1, data: "still here" });
+  host.send({ type: "close_room" });
+  await guest.closed(4001, "room closed");
+  await host.closed(4001, "room closed");
+  expect(await relay.proc.exited).toBe(0);
+});

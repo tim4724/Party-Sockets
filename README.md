@@ -13,7 +13,19 @@ Minimal WebSocket relay server for party games. Clients share rooms and exchange
 
 ## Run
 
+Pushes to `main` build the [Rust relay](src/main.rs) for the Kubernetes preview.
+Release tags still build Bun for Fly.io production. Both listen on port 3000 by
+default. See [the resource comparison](bench/README.md) for measurements and
+the implications of Fly's shared CPU quota.
+
 ```sh
+# Rust on Linux or macOS with a current stable toolchain
+cargo build --locked --release
+./target/release/party-sockets
+```
+
+```sh
+# Bun
 bun run server.ts
 # or
 PORT=8080 bun run server.ts
@@ -197,7 +209,34 @@ ws.send(JSON.stringify({
 ```sh
 docker build -t party-sockets .
 docker run -p 3000:3000 -e PORT=3000 party-sockets
+
+# Rust image, running as UID 1001
+docker build -f Dockerfile.rust -t party-sockets-rust .
+docker run --rm --cpus=1 --memory=256m -p 3000:3000 party-sockets-rust
 ```
+
+### Rust resource limits
+
+The relay runs one Tokio event loop and shares encoded WebSocket frames across
+recipients. Each socket starts with a 512-byte read buffer. Incoming frames
+and reassembled messages have a 16 MiB ceiling.
+
+The 32 MiB outbound budget counts a shared payload once and includes an
+allowance for each queued reference. The server reserves 1 MiB for control
+messages. When a send or state update would exceed the remaining budget,
+the sender receives `Server busy`. Once a socket blocks, adding more than
+256 queued frames or 256 KiB can close it with code `1013`. Five seconds
+without write progress drops the connection, possibly without a close
+frame. Clients can retry with the same `clientId`.
+
+Rust remembers SHA-256 digests of client IDs. A room can remember 8,192
+distinct slots and the server can remember 262,144 across all rooms. New
+identities get `Room slot limit reached` or `Server full` at these limits.
+Existing identities can still reconnect subject to room capacity. Closing a
+room releases its history. Kernel buffers and in-flight reads also use memory.
+
+Outgoing messages wake the writer immediately. Frames already queued for a
+socket can share a network write. The relay has no configurable waiting period.
 
 ## Configuration
 
@@ -252,12 +291,54 @@ Starter Grafana dashboard at [`ops/grafana-dashboard.json`](ops/grafana-dashboar
 ## Test
 
 ```sh
-# Unit tests (in-process, no network)
-bun test
+# In-process tests and fast compatibility tests on local ports
+bun run test
+
+# Rust unit tests and the local DNS/IPv6 peer probe
+cargo test --locked
 
 # Live tests against a deployed instance
 LIVE_URL=https://your-relay.example.com bun run test:live
 ```
+
+### Verify another server implementation
+
+[The compatibility suite](tests/contract.test.ts) uses Bun as the test runner and
+interacts with the server through HTTP, WebSockets and process signals. These
+commands run the same checks against the reference server and a compiled candidate.
+
+```sh
+bun run test:contract
+cargo build --locked --release
+RELAY_BIN=./target/release/party-sockets bun run test:contract
+
+# Include the real two-minute host disconnect timeout
+CONTRACT_SLOW=1 RELAY_BIN=./target/release/party-sockets bun run test:contract
+```
+
+Set `RELAY_BIN` to an executable path. The runner starts a fresh process without
+arguments for each test, supplies `PORT`, `INSTANCE_ID` and `REGION`, waits for
+`/health`, and stops the process afterward. The Fly routing test also sets
+`FLY_APP_NAME` and `DASHBOARD_URL`. The shutdown test sends `SIGTERM` directly
+to the executable.
+
+CI runs the fast cases against both servers. They check the wire protocol, room
+lifecycle, concurrent joins, retained state, controller URLs, HTTP responses,
+metrics, Fly replay headers and graceful shutdown. Use the live tests separately
+to verify routing between deployed machines.
+
+## Kubernetes preview
+
+After both test jobs pass on `main`, CI publishes `Dockerfile.rust` as
+`ghcr.io/tim4724/party-sockets:rust-sha-<short SHA>` for Linux amd64 and arm64.
+The self-hosted runner rolls out `party-sockets-dev` at
+`wss://ws-dev.paperballoon.games`. Check the deployed image and
+[`/health`](https://ws-dev.paperballoon.games/health) after rollout.
+
+Release tags continue to publish the Bun `Dockerfile` for Fly. The preview
+uses a separate tag so tagging the same commit leaves its image intact.
+To revert a preview, restore the previous image in the `party-sockets-dev`
+deployment and revert the workflow selection before the next push to `main`.
 
 ## Fly deployment
 

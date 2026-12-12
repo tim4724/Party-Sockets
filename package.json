@@ -4,7 +4,8 @@
   "description": "Minimal WebSocket relay server for party games",
   "scripts": {
     "start": "bun run server.ts",
-    "test": "bun test server.test.ts",
+    "test": "bun test server.test.ts tests/contract.test.ts",
+    "test:contract": "bun test tests/contract.test.ts",
     "test:live": "bun test server.live.test.ts"
   }
 }

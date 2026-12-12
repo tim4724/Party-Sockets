@@ -1,4 +1,4 @@
-# Preview deployment tracking the latest `main` build.
+# Rust preview deployment tracking the latest `main` build.
 # Applied by CI (see .github/workflows/deploy.yml, deploy-ws-dev job) on every push to main;
 # image is updated via `kubectl set image` after this is applied, so the tag below is just
 # the initial placeholder.
@@ -18,6 +18,8 @@ spec:
         app: party-sockets-dev
     spec:
       automountServiceAccountToken: false
+      # Match Fly's drain window so active games can finish during a rollout.
+      terminationGracePeriodSeconds: 300
       containers:
         - name: party-sockets-dev
           image: ghcr.io/tim4724/party-sockets:placeholder
