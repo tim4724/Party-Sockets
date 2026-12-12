@@ -67,8 +67,7 @@ const { version: VERSION } = await import("./package.json");
 
 const PORT = parseInt(process.env.PORT || "3000", 10);
 
-// Generic identity for instance-pinned routing. FLY_* fallbacks are the only
-// platform leak; on other platforms set INSTANCE_ID / REGION directly.
+// Generic labels can be set on any platform. Only Fly supports replay routing.
 const INSTANCE_ID = process.env.INSTANCE_ID ?? process.env.FLY_MACHINE_ID ?? "";
 const REGION = process.env.REGION ?? process.env.FLY_REGION ?? "";
 const FLY_APP = process.env.FLY_APP_NAME ?? "";
@@ -149,16 +148,15 @@ function incrementStat(origin: string, field: keyof OriginCounters) {
 }
 
 // --- Room code generation ---
-// 6-char base58 codes. When FLY_REGION is set, the top 5 bits encode the
+// 6-char base58 codes. On Fly, the top 5 bits encode the
 // region index so any peer can decode the code and fly-replay directly to the
-// home region. Locally (no FLY_REGION) we use the full 35-bit random space;
-// the routing layer is a no-op there because FLY_APP_NAME is also unset.
+// home region. Outside Fly we use the full 35-bit random space.
 
 const CODE_LENGTH = 6;
 const BODY_BITS = 30;
 const TOTAL_BITS = BODY_BITS + REGION_BITS;
 const MAX_CODE_VALUE = Math.pow(2, TOTAL_BITS) - 1;
-const REGION_IDX = REGION ? encodeRegion(REGION) : null;
+const REGION_IDX = FLY_APP ? encodeRegion(REGION) : null;
 
 // Multiplication, not <<, when packing the region prefix. JS bitwise ops
 // coerce to int32, so any region index whose bit pattern lands in the int32
@@ -215,13 +213,8 @@ interface Peer {
 }
 
 async function getPeers(): Promise<Peer[]> {
-  // Re-read env at call time so tests can mutate FLY_APP_NAME after module
-  // load. The module-level FLY_APP constant is for code paths that genuinely
-  // need a snapshot (e.g. DASHBOARD_URL).
-  const app = process.env.FLY_APP_NAME ?? "";
-  if (!app) return [];
   try {
-    const records = await dns.resolveTxt(`vms.${app}.internal`);
+    const records = await dns.resolveTxt(`vms.${FLY_APP}.internal`);
     return records.flat().join("")
       .split(",")
       .map((s) => {
@@ -238,8 +231,7 @@ async function getPeers(): Promise<Peer[]> {
 // codes encode their home region, so callers always pass a specific region —
 // we never probe across regions. Empty `region` short-circuits to null.
 export async function findRoomOnPeers(code: string, region: string): Promise<string | null> {
-  const app = process.env.FLY_APP_NAME ?? "";
-  if (!app || !region) return null;
+  if (!FLY_APP || !region) return null;
   const peers = (await getPeers()).filter((p) => p.region === region);
   if (peers.length === 0) return null;
 
@@ -252,8 +244,10 @@ export async function findRoomOnPeers(code: string, region: string): Promise<str
       controller.signal,
       AbortSignal.timeout(PEER_PROBE_TIMEOUT_MS),
     ]);
+    // Pin the lookup so a miss on the target returns 404 without probing
+    // its siblings again. Existing machines honor this during rolling deploys.
     const res = await fetch(
-      `http://${id}.vm.${app}.internal:${PORT}/room/${encodeURIComponent(code)}`,
+      `http://${id}.vm.${FLY_APP}.internal:${PORT}/room/${encodeURIComponent(code)}?instance=${encodeURIComponent(id)}`,
       { signal },
     );
     if (!res.ok) throw new Error("miss");
@@ -759,7 +753,7 @@ const server = Bun.serve({
     // Loop prevention: when force_self fires, Fly delivers the request back
     // here with a fly-replay-src header indicating the prior replay. If we
     // see it, we're the fallback target — don't re-emit a replay.
-    const requestedInstance = url.searchParams.get("instance");
+    const requestedInstance = FLY_APP ? url.searchParams.get("instance") : null;
     const isReplayFallback = req.headers.has("fly-replay-src");
     if (requestedInstance && requestedInstance !== INSTANCE_ID) {
       if (!isReplayFallback) {
@@ -937,7 +931,10 @@ function _setHostGraceForTest(ms?: number) {
   hostGraceMs = ms ?? HOST_DISCONNECT_GRACE_MS;
 }
 
-process.on("SIGTERM", () => { drain(); });
-process.on("SIGINT", () => { drain(); });
+// Imported test servers share a process and manage their own lifetimes.
+if (import.meta.main) {
+  process.on("SIGTERM", () => { drain(); });
+  process.on("SIGINT", () => { drain(); });
+}
 
 export { server, rooms, drain, _resetDrainForTest, _setHostGraceForTest };

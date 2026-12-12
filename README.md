@@ -265,9 +265,9 @@ On [Fly.io](https://fly.io) the platform-injected env vars unlock cross-instance
 
 | variable | role |
 |----------|------|
-| `FLY_APP_NAME` | Enables DNS-based peer probe and default `DASHBOARD_URL` |
+| `FLY_APP_NAME` | Enables Fly replay routing, DNS-based peer discovery and the default `DASHBOARD_URL` |
 | `FLY_MACHINE_ID` | Fallback for `INSTANCE_ID` |
-| `FLY_REGION` | Fallback for `REGION`; enables region-encoded room codes |
+| `FLY_REGION` | Fallback for `REGION` |
 
 ### Multi-instance routing
 
@@ -284,13 +284,13 @@ new WebSocket("wss://your-relay.fly.dev/Mu5h6Z?instance=00bb33ff");
 new WebSocket("wss://your-relay.fly.dev/Mu5h6Z");
 ```
 
-Single-instance deployments can omit both; they're no-ops when no peers exist. Redirects use `fly-replay` headers; swap the helpers in `server.ts` for other platforms.
+Each peer probe includes the target's `?instance=` pin so a miss returns a local 404 without further probes. Without `FLY_APP_NAME`, the server ignores routing hints and handles all requests locally, even when `INSTANCE_ID` and `REGION` are set.
 
 Stale `?instance=` values (machine replaced or destroyed) fall through to local handling rather than erroring; clients get a clean "Room not found" on join instead of a connection failure.
 
 ### Room code region encoding
 
-When `FLY_REGION` is set, the top 5 bits of the room code encode the region index from `regions.ts`, so any peer can route a `/<code>` or `/room/<code>` request directly to the home region. Locally, the full 35-bit space is random and region routing is skipped.
+When `FLY_APP_NAME` is set and the region appears in `regions.ts`, the top 5 bits of the room code encode the region index so any peer can route a `/<code>` or `/room/<code>` request directly to the home region. Otherwise the full 35-bit space is random and region routing is skipped.
 
 ### Dashboard default
 

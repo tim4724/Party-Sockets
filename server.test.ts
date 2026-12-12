@@ -1,7 +1,6 @@
 import { describe, test, expect, beforeAll, afterAll, afterEach, mock } from "bun:test";
 
-// Mock node:dns/promises for the peer-probe tests. No-op for the other tests
-// since they leave FLY_APP_NAME unset, so the probe never reaches DNS lookup.
+// Simulate one sibling in the local region and one in a remote region.
 mock.module("node:dns/promises", () => ({
   resolveTxt: async (host: string) => {
     if (host === "vms.test-app.internal") return [["abc123 fra,def456 iad"]];
@@ -1189,21 +1188,37 @@ describe("instance routing", () => {
   });
 
   test("serves locally when ?instance= matches local INSTANCE_ID", async () => {
-    // In the test env, INSTANCE_ID falls back to "" — use that.
-    const res = await fetch(`http://localhost:${server.port}/health`);
+    const res = await fetch(`http://localhost:${server.port}/health?instance=test-machine`);
     expect(res.status).toBe(200);
     expect(res.headers.get("fly-replay")).toBeNull();
   });
 
-  test("/<code> for unknown room falls through when probes don't find it", async () => {
-    // Same-region 6-char code: enters the routing block, hits the same-region
-    // peer probe. globalThis.fetch isn't mocked here so the probes hit real
-    // DNS for *.vm.test-app.internal — which doesn't resolve, so probes fail
-    // fast and findRoomOnPeers returns null. The request falls through to the
-    // catch-all (302) with no fly-replay header — that's what we're guarding.
-    const code = codeForRegion("fra", 42);
-    const res = await fetch(`http://localhost:${server.port}/${code}`, { redirect: "manual" });
-    expect(res.headers.get("fly-replay")).toBeNull();
+  test("generic labels without FLY_APP_NAME do not enable replay", async () => {
+    // Load a separate module because routing configuration is captured at startup.
+    const env = { ...process.env };
+    try {
+      delete process.env.FLY_APP_NAME;
+      delete process.env.FLY_MACHINE_ID;
+      delete process.env.FLY_REGION;
+      Object.assign(process.env, { REGION: "fra", INSTANCE_ID: "local", PORT: "0" });
+      const standalone = await import(`./server.ts?standalone`);
+      try {
+        const base = `http://localhost:${standalone.server.port}`;
+        const health = await fetch(`${base}/health?instance=old`);
+        expect(health.status).toBe(200);
+        const missing = await fetch(`${base}/room/${codeForRegion("iad")}`);
+        expect(missing.status).toBe(404);
+        expect(missing.headers.get("x-instance-id")).toBe("local");
+        expect(missing.headers.get("fly-replay")).toBeNull();
+      } finally {
+        standalone.server.stop(true);
+      }
+    } finally {
+      for (const key of ["FLY_APP_NAME", "FLY_MACHINE_ID", "FLY_REGION", "REGION", "INSTANCE_ID", "PORT"]) {
+        if (env[key] === undefined) delete process.env[key];
+        else process.env[key] = env[key];
+      }
+    }
   });
 
   test("?instance= takes precedence over /<code>", async () => {
@@ -1231,6 +1246,7 @@ describe("peer probe", () => {
   // (the test hitting the server) pass through to the real fetch.
   let origFetch: typeof globalThis.fetch;
   const peerStatus = new Map<string, number>();
+  const probes: string[] = [];
 
   beforeAll(() => {
     origFetch = globalThis.fetch;
@@ -1238,6 +1254,7 @@ describe("peer probe", () => {
       const u = typeof url === "string" ? url : url.toString();
       const m = u.match(/^http:\/\/([a-z0-9]+)\.vm\.test-app\.internal:\d+\//);
       if (m) {
+        probes.push(u);
         const id = m[1];
         const status = peerStatus.get(id) ?? 404;
         return new Response(status === 200 ? "{}" : "not found", { status });
@@ -1252,6 +1269,24 @@ describe("peer probe", () => {
 
   afterEach(() => {
     peerStatus.clear();
+    probes.length = 0;
+  });
+
+  test("a missing room is probed once and the pinned peer does not probe back", async () => {
+    const code = codeForRegion("fra", 42);
+    const base = `http://localhost:${server.port}/room/${code}`;
+    expect((await origFetch(base)).status).toBe(404);
+    expect(probes).toHaveLength(1);
+    expect(probes[0]).toEndWith(`/room/${code}?instance=abc123`);
+
+    // Handle the same lookup as the receiving machine. Even if a sibling
+    // claims the room, the pinned request checks only the local room map.
+    peerStatus.set("abc123", 200);
+    expect((await origFetch(`${base}?instance=test-machine`)).status).toBe(404);
+    expect(probes).toHaveLength(1);
+    rooms.set(code, { maxClients: 2, origin: "test", members: [], active: 1 });
+    expect((await origFetch(`${base}?instance=test-machine`)).status).toBe(200);
+    expect(probes).toHaveLength(1);
   });
 
   test("fly-replays to the same-region peer that holds the room", async () => {
