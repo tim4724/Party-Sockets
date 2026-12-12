@@ -440,8 +440,8 @@ function handleCreate(ws: ServerWebSocket<ClientData>, msg: { clientId: string; 
   if (!msg.clientId || typeof msg.clientId !== "string") {
     return send(ws, { type: "error", message: "clientId is required" });
   }
-  if (!msg.maxClients || typeof msg.maxClients !== "number" || msg.maxClients < 1) {
-    return send(ws, { type: "error", message: "maxClients must be a positive number" });
+  if (!Number.isSafeInteger(msg.maxClients) || msg.maxClients < 1) {
+    return send(ws, { type: "error", message: "maxClients must be a positive safe integer" });
   }
   if (msg.url !== undefined) {
     const urlError = validateUrlTemplate(msg.url);
@@ -885,6 +885,10 @@ const server = Bun.serve({
         msg = JSON.parse(raw as string);
       } catch {
         return send(ws, { type: "error", message: "Invalid JSON" });
+      }
+
+      if (!msg || typeof msg !== "object" || Array.isArray(msg) || typeof msg.type !== "string") {
+        return send(ws, { type: "error", message: "Expected an object with a string type" });
       }
 
       switch (msg.type) {

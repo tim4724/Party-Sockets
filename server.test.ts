@@ -109,10 +109,12 @@ describe("room creation", () => {
 
   test("rejects create with invalid maxClients", async () => {
     const ws = track(await connect());
-    sendMsg(ws, { type: "create", clientId: "aaa", maxClients: 0 });
-    const msg = await waitForType(ws, "error");
-
-    expect(msg.message).toContain("maxClients");
+    for (const maxClients of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "2", null]) {
+      sendMsg(ws, { type: "create", clientId: "aaa", maxClients });
+      const msg = await waitFor(ws);
+      expect(msg.type).toBe("error");
+      expect(msg.message).toContain("maxClients");
+    }
   });
 
   test("rejects second create from same connection", async () => {
@@ -1124,6 +1126,16 @@ describe("room code generation", () => {
 });
 
 describe("protocol errors", () => {
+  test("rejects malformed envelopes and keeps the connection usable", async () => {
+    const ws = track(await connect());
+    for (const value of [null, 1, "create", [], {}, { type: false }]) {
+      ws.send(JSON.stringify(value));
+      expect((await waitFor(ws)).type).toBe("error");
+    }
+    sendMsg(ws, { type: "create", clientId: "host", maxClients: 1 });
+    expect((await waitFor(ws)).type).toBe("created");
+  });
+
   test("rejects invalid JSON", async () => {
     const ws = track(await connect());
     ws.send("not json");

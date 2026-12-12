@@ -154,13 +154,13 @@ sequenceDiagram
 
 ## Protocol reference
 
-All messages are JSON over WebSocket.
+Each WebSocket message must be a JSON object with a string `type`. The server returns an `error` for malformed messages and keeps the connection open.
 
 ### Client → Server
 
 | type | fields | description |
 |------|--------|-------------|
-| `create` | `clientId`, `maxClients`, `url?` | Create a new room. Server assigns the 6-char code. Keep `clientId` private; presenting it again reclaims the slot. `url` is an optional controller-URL template, see [Controller URL](#controller-url). |
+| `create` | `clientId`, `maxClients`, `url?` | Create a new room. The server assigns the 6-char code. `maxClients` must be a positive safe integer and includes the host. Keep `clientId` private to reclaim your slot. For the optional `url` template, see [Controller URL](#controller-url). |
 | `join` | `clientId`, `room` | Join an existing room. Reusing your prior `clientId` reclaims your slot. |
 | `send` | `data`, `to?` | Send to all peers or a specific peer (`to` is a numeric index). |
 | `set_state` | `data` | **Host only** (slot `0`). Retain a single state snapshot, replayed to clients on join/reconnect and pushed live to current peers. `data` is required; `null` is retained and replayed as `null` (a cleared-state signal), not removed. Capped at 16 KiB (UTF-8 bytes of the serialized payload). |
