@@ -1,7 +1,11 @@
 name: Test
 
 on:
+  workflow_call:
+  # Deploy calls this workflow for main and release tags.
   push:
+    branches-ignore: [main]
+    tags-ignore: ["[0-9]*"]
   pull_request:
     branches: [main]
 

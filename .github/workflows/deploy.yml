@@ -11,7 +11,11 @@ on:
       - main
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   build:
+    needs: test
     uses: ./.github/workflows/docker-publish.yml
     permissions:
       contents: read
