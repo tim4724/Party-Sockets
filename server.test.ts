@@ -31,9 +31,9 @@ function codeForRegion(region: string, body = 0): string {
 
 const URL = `ws://localhost:${server.port}`;
 
-function connect(): Promise<WebSocket> {
+function connect(origin?: string): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(URL);
+    const ws = origin ? new WebSocket(URL, { headers: { Origin: origin } }) : new WebSocket(URL);
     ws.onopen = () => resolve(ws);
     ws.onerror = (e) => reject(e);
   });
@@ -1095,6 +1095,31 @@ describe("metrics endpoint", () => {
     expect(text).toContain("party_sockets_connections_total");
     expect(text).toContain("process_resident_memory_bytes");
     expect(text).toContain("process_uptime_seconds");
+  });
+
+  test("overflow counters keep accumulating when an origin becomes active", async () => {
+    // Fill the named counter slots without keeping any rooms open.
+    for (let i = 0; i < 100; i++) {
+      const socket = await connect(`https://site${i}.example`);
+      socket.close();
+    }
+    const scrape = async () => (await fetch(`${HTTP_URL}/metrics`)).text();
+    const overflow = (text: string, metric: string) => {
+      const line = text.split("\n").find(l =>
+        l.startsWith(`party_sockets_${metric}{`) && l.includes('origin="__other__"'));
+      return line ? Number(line.split(" ").at(-1)) : 0;
+    };
+    const origin = "https://overflow.example";
+    (await connect(origin)).close();
+    const before = await scrape();
+    const ws = track(await connect(origin));
+    sendMsg(ws, { type: "create", clientId: "host", maxClients: 2 });
+    await waitForType(ws, "created");
+    const after = await scrape();
+    expect(overflow(after, "connections_total")).toBe(overflow(before, "connections_total") + 1);
+    expect(overflow(after, "rooms_created_total")).toBe(overflow(before, "rooms_created_total") + 1);
+    expect(after).toMatch(/party_sockets_origins_tracked\{[^}]+\} 100$/m);
+    expect(after).toMatch(/party_sockets_rooms_by_origin\{[^}]+origin="https:\/\/overflow\.example"\} 1$/m);
   });
 });
 

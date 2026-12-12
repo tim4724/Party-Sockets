@@ -79,17 +79,9 @@ const DASHBOARD_URL = process.env.DASHBOARD_URL
 // slow sibling without giving up.
 const PEER_PROBE_TIMEOUT_MS = 3000;
 
-// Cap per-origin Prometheus series to avoid blowing up cardinality on a
-// scanner cycling through random Origin headers. The total-origin count
-// is exposed separately as `party_sockets_origins_tracked` so visibility
-// of "are we capping?" stays.
+// Bound each metric to this many named origins plus one overflow bucket.
 const MAX_ORIGIN_SERIES = 100;
-
-// Storage cap for originCounters. Without this, a scanner cycling unique
-// Origin headers leaks ~50 bytes per request indefinitely. Sized larger
-// than MAX_ORIGIN_SERIES so the overflow `__other__` bucket still has
-// signal beyond the visible window. Eviction is LRU on increment.
-const MAX_ORIGIN_COUNTERS = 500;
+const OTHER_ORIGIN = "__other__";
 
 // Cap the retained per-room host snapshot. One blob is held per live room for
 // its lifetime, so this bounds the worst-case memory a client can park on the
@@ -139,23 +131,21 @@ interface OriginCounters {
 }
 
 const originCounters = new Map<string, OriginCounters>();
+const overflowCounters: OriginCounters = { connections: 0, rooms: 0 };
 
 function incrementStat(origin: string, field: keyof OriginCounters) {
-  // Re-insert on touch so Map iteration order is LRU: the oldest entry
-  // (front of the map) is the next eviction candidate, and busy origins
-  // keep getting moved to the back.
+  // Assign counter labels once per process. Moving historical counts when
+  // live rankings change would look like resets and spikes to Prometheus.
   let entry = originCounters.get(origin);
-  if (entry) {
-    originCounters.delete(origin);
-  } else {
-    if (originCounters.size >= MAX_ORIGIN_COUNTERS) {
-      const oldest = originCounters.keys().next().value;
-      if (oldest !== undefined) originCounters.delete(oldest);
+  if (!entry) {
+    if (origin === OTHER_ORIGIN || originCounters.size >= MAX_ORIGIN_SERIES) {
+      overflowCounters[field]++;
+      return;
     }
     entry = { connections: 0, rooms: 0 };
+    originCounters.set(origin, entry);
   }
   entry[field]++;
-  originCounters.set(origin, entry);
 }
 
 // --- Room code generation ---
@@ -696,48 +686,49 @@ function metricsText(): string {
   lines.push(`# TYPE party_sockets_rooms gauge`);
   lines.push(`party_sockets_rooms{${lbl}} ${roomCount}`);
 
-  lines.push(`# HELP party_sockets_origins_tracked Distinct origins seen since boot`);
+  lines.push(`# HELP party_sockets_origins_tracked Origins with individual counters since boot`);
   lines.push(`# TYPE party_sockets_origins_tracked gauge`);
   lines.push(`party_sockets_origins_tracked{${lbl}} ${originCounters.size}`);
 
-  // Cap per-origin series. Sort by the union of live clients + since-boot
-  // connections so a noisy/abusive origin doesn't crowd out a legitimate
-  // active one. Origins beyond the cap are aggregated into a single bucket.
-  const allOrigins = new Set<string>([...origins.keys(), ...originCounters.keys()]);
-  const ranked = [...allOrigins]
-    .map((n) => {
-      const live = origins.get(n) ?? { rooms: 0, clients: 0 };
-      const tot = originCounters.get(n) ?? { connections: 0, rooms: 0 };
-      return { name: n, live, tot, score: live.clients * 1000 + tot.connections };
-    })
-    .sort((a, b) => b.score - a.score);
+  // Keep zero gauges for tracked origins when space permits. Active origins
+  // take priority, independently of which origins have named counters.
+  for (const origin of originCounters.keys()) {
+    if (!origins.has(origin)) origins.set(origin, { clients: 0, rooms: 0 });
+  }
+  const other = origins.get(OTHER_ORIGIN) ?? { clients: 0, rooms: 0 };
+  origins.delete(OTHER_ORIGIN);
+  const ranked = [...origins].sort((a, b) => b[1].clients - a[1].clients);
   const visible = ranked.slice(0, MAX_ORIGIN_SERIES);
-  const overflow = ranked.slice(MAX_ORIGIN_SERIES);
-  function emitOriginSamples(metric: string, getValue: (e: typeof ranked[number]) => number) {
-    for (const e of visible) {
-      lines.push(`${metric}{${lbl},origin="${promLabel(e.name)}"} ${getValue(e)}`);
-    }
-    if (overflow.length > 0) {
-      const sum = overflow.reduce((a, e) => a + getValue(e), 0);
-      lines.push(`${metric}{${lbl},origin="__other__"} ${sum}`);
+  for (const [, stats] of ranked.slice(MAX_ORIGIN_SERIES)) {
+    other.clients += stats.clients;
+    other.rooms += stats.rooms;
+  }
+  if (other.rooms) visible.push([OTHER_ORIGIN, other]);
+
+  const counters = [...originCounters];
+  if (overflowCounters.connections) counters.push([OTHER_ORIGIN, overflowCounters]);
+
+  function emitOriginSamples<T>(metric: string, samples: [string, T][], field: keyof T) {
+    for (const [origin, stats] of samples) {
+      lines.push(`${metric}{${lbl},origin="${promLabel(origin)}"} ${stats[field]}`);
     }
   }
 
   lines.push(`# HELP party_sockets_clients_by_origin Live clients labeled by origin`);
   lines.push(`# TYPE party_sockets_clients_by_origin gauge`);
-  emitOriginSamples("party_sockets_clients_by_origin", (e) => e.live.clients);
+  emitOriginSamples("party_sockets_clients_by_origin", visible, "clients");
 
   lines.push(`# HELP party_sockets_rooms_by_origin Live rooms labeled by origin`);
   lines.push(`# TYPE party_sockets_rooms_by_origin gauge`);
-  emitOriginSamples("party_sockets_rooms_by_origin", (e) => e.live.rooms);
+  emitOriginSamples("party_sockets_rooms_by_origin", visible, "rooms");
 
   lines.push(`# HELP party_sockets_connections_total WebSocket connections opened since boot`);
   lines.push(`# TYPE party_sockets_connections_total counter`);
-  emitOriginSamples("party_sockets_connections_total", (e) => e.tot.connections);
+  emitOriginSamples("party_sockets_connections_total", counters, "connections");
 
   lines.push(`# HELP party_sockets_rooms_created_total Rooms created since boot`);
   lines.push(`# TYPE party_sockets_rooms_created_total counter`);
-  emitOriginSamples("party_sockets_rooms_created_total", (e) => e.tot.rooms);
+  emitOriginSamples("party_sockets_rooms_created_total", counters, "rooms");
 
   lines.push(`# HELP process_resident_memory_bytes Resident memory size of the bun process`);
   lines.push(`# TYPE process_resident_memory_bytes gauge`);

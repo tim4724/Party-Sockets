@@ -229,13 +229,15 @@ Check whether a room exists on this server. The handling machine's ID is returne
 
 ### `GET /metrics`
 
-Prometheus exposition format. Exposes:
+The server exposes these metrics in Prometheus text format.
 
-- `party_sockets_clients` / `party_sockets_rooms`: live gauges
-- `party_sockets_clients_by_origin` / `party_sockets_rooms_by_origin`: same, labeled by origin
-- `party_sockets_connections_total` / `party_sockets_rooms_created_total`: since-boot counters per origin
-- `party_sockets_origins_tracked`: origins currently tracked (size of internal map; capped at 500 with LRU eviction)
-- `process_resident_memory_bytes`, `process_heap_used_bytes`, `process_uptime_seconds`: runtime health
+- `party_sockets_clients` / `party_sockets_rooms` show live totals.
+- `party_sockets_clients_by_origin` / `party_sockets_rooms_by_origin` show live counts for up to 100 origins ranked by connected clients.
+- `party_sockets_connections_total` / `party_sockets_rooms_created_total` keep individual counters for the first 100 origins to open a WebSocket in each process. Even a short connection reserves its label until restart. This keeps historical counts stable as live traffic changes.
+- `party_sockets_origins_tracked` reports how many origins have individual counters.
+- `process_resident_memory_bytes`, `process_heap_used_bytes` and `process_uptime_seconds` report process health.
+
+Each per-origin metric groups remaining origins under `__other__`. The origins in this group can differ between gauges and counters.
 
 All series are labeled with `instance`, `region`, `version`.
 
