@@ -1324,7 +1324,7 @@ describe("peer probe", () => {
   test("?instance=<any> emits fly-replay (Fly handles wake / fallback)", async () => {
     // We no longer pre-validate against DNS — DNS only lists running
     // machines, so validation would block wakes for stopped targets.
-    // Trust fallback=force_self to handle truly-unknown IDs.
+    // This checks the relay header only. Fly can reject malformed IDs.
     const res = await origFetch(`http://localhost:${server.port}/health?instance=deadbeef`, {
       redirect: "manual",
     });

@@ -286,7 +286,7 @@ new WebSocket("wss://your-relay.fly.dev/Mu5h6Z");
 
 Each peer probe includes the target's `?instance=` pin so a miss returns a local 404 without further probes. Without `FLY_APP_NAME`, the server ignores routing hints and handles all requests locally, even when `INSTANCE_ID` and `REGION` are set.
 
-Stale `?instance=` values (machine replaced or destroyed) fall through to local handling rather than erroring; clients get a clean "Room not found" on join instead of a connection failure.
+When a pin points to a retired machine and Fly falls back to the relay, HTTP requests receive a 302 redirect with `instance` removed. WebSocket upgrades proceed locally, so a client can receive "Room not found" on join. Fly can reject malformed machine IDs before fallback.
 
 ### Room code region encoding
 
@@ -299,3 +299,5 @@ When `FLY_APP_NAME` is set, `DASHBOARD_URL` defaults to Fly's hosted Grafana for
 ### Live tests
 
 `bun run test:live` pulls machine IDs from `flyctl` automatically (requires `fly` CLI and auth). Pass `LIVE_INSTANCES=id1,id2` to override. Multi-machine tests self-skip on single-machine deployments.
+
+The stale-instance test uses a retired machine ID for the default Fly app, `party-sockets`. Set `LIVE_STALE_INSTANCE` to override it. For another app, set `FLY_APP_NAME` and supply a retired ID from that app or the stale-instance test will skip.

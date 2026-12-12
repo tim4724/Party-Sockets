@@ -263,11 +263,9 @@ export async function findRoomOnPeers(code: string, region: string): Promise<str
 }
 
 function flyReplayToInstance(id: string): Response {
-  // instance= forces cross-region routing; timeout=5s lets a scaled-to-zero
-  // or suspended target wake up; fallback=force_self handles unreachable or
-  // unknown IDs by serving locally. We don't pre-validate the ID because
-  // Fly's 6PN DNS only lists running machines — pre-filtering would block
-  // wake-ups for stopped/suspended targets.
+  // Give stopped or suspended machines 5s to wake up. Fly can fall back
+  // to this machine if the target is unreachable, but can reject malformed
+  // IDs before fallback. Checking DNS first would exclude sleeping machines.
   return new Response(null, {
     status: 409,
     headers: { "fly-replay": `instance=${id};timeout=5s;fallback=force_self` },
@@ -746,7 +744,7 @@ const server = Bun.serve({
     // Platform-specific (Fly.io). URL/QR clients pin via ?instance=<id>; manual
     // entry uses /<code> in the path and we discover the holding machine via
     // peer probe. We don't pre-validate the ID — fly-replay's
-    // fallback=force_self handles stale/unknown IDs by serving locally, and
+    // fallback=force_self returns stale pins to the relay, and
     // pre-validation against DNS would block wakes for stopped/suspended
     // machines (DNS only lists running ones).
     //

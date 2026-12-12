@@ -55,6 +55,9 @@ afterEach(() => {
 // re-shell out to flyctl. Returns [] when neither env override nor flyctl
 // yields a result — multi-machine tests then self-skip.
 const FLY_APP = process.env.FLY_APP_NAME ?? "party-sockets";
+// Fly can reject malformed IDs before replay. Use a retired machine from the target app.
+const STALE_INSTANCE = process.env.LIVE_STALE_INSTANCE ||
+  (FLY_APP === "party-sockets" ? "0804549bd66568" : "");
 
 interface Machine { id: string; region: string; state: string }
 
@@ -133,11 +136,18 @@ describe.skipIf(!LIVE)("live", () => {
     expect((await peerLeft).index).toBe(joined.index);
   });
 
-  test("stale ?instance= falls back to a healthy machine (no 502)", async () => {
-    const res = await fetch(`${HTTP_URL}/?instance=deadbeef00000000`);
+  test.skipIf(!STALE_INSTANCE)("stale ?instance= redirects to an unpinned health check", async () => {
+    const pinned = new URL(`${HTTP_URL}/health`);
+    pinned.searchParams.set("instance", STALE_INSTANCE);
+    const fallback = await fetch(pinned, { redirect: "manual" });
+    expect(fallback.status).toBe(302);
+    const location = fallback.headers.get("location");
+    expect(location).toBe("/health");
+
+    const res = await fetch(new URL(location!, pinned), { redirect: "manual" });
     expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("text/html");
-  });
+    expect(await res.json()).toEqual({ status: "ok" });
+  }, 15000); // Allow for the 5s Fly replay timeout and a cold start.
 
   // Cross-region WS handshakes (fra→nrt etc.) can run well past the default
   // 5s test timeout from a local machine.
