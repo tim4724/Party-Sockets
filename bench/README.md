@@ -1,6 +1,6 @@
 # Load testing
 
-Run from the repository root with Docker and cgroup v2.
+Needs Docker and cgroup v2. The default mode is `burst`.
 
 ```sh
 sh bench/run.sh

@@ -2,25 +2,16 @@
 
 Minimal WebSocket relay server for party games. Clients share rooms and exchange messages; the server just forwards them.
 
+The first half of this page is for game clients. To host a relay yourself, start at [Run](#run).
+
 ## How it works
 
-- A client **creates** a room and gets a 6-char code plus a max client limit. Others **join** with the code.
+- A client **creates** a room with a max client limit and gets a 6-char code. Others **join** with the code.
 - Each member gets a stable numeric `index` (slot id): `0` for the host, then `1`, `2`, and so on. Indices are never reassigned.
 - Clients pick their own `clientId`. It stays server-side as the secret for their slot, so reconnecting with the same `clientId` resumes that slot.
 - Messages are **broadcast** to every peer or **sent** to one peer by index.
 - The host (slot `0`) can retain one **state** snapshot. The server replays it to any client on join or reconnect and pushes it live on every update. It lasts only as long as the room.
 - Rooms are cleaned up when empty.
-
-## Run
-
-The relay is a single Rust binary that listens on port 3000 by default.
-
-```sh
-cargo build --locked --release
-./target/release/party-sockets
-# or
-PORT=8080 ./target/release/party-sockets
-```
 
 ## Usage
 
@@ -89,11 +80,9 @@ ws.onmessage = (event) => {
 
 Joining with the same `clientId` replaces the old connection in the same slot; no special reconnect message needed. The server closes the previous WebSocket with code `4000` and reason `"replaced"`. Treat that as terminal in your reconnect loop, otherwise the new connection will be torn down by the next replacement.
 
-Since the `clientId` stays on the original client, another connection can't *take over* your slot, but they can fill the cap spot it freed when you disconnected. Reconnect is best-effort: if the room re-filled while you were gone you'll get `Room is full`. Persist `clientId` locally if you want reconnect to survive a refresh.
+Since the `clientId` stays on the original client, another connection can't *take over* your slot, but they can fill the cap spot it freed when you disconnected. Reconnect is best-effort: if the room re-filled while you were gone you'll get `Room is full`.
 
 Hosts reconnect like guests: send `join` with the original `clientId` and room code, not another `create`.
-
-On a successful (re)join the server replays the host's latest retained snapshot as a `state` message right after `joined`, so a peer that dropped briefly catches up without the host re-sending anything. The snapshot only survives while the room does. If every member disconnects, the room (and its snapshot) is cleaned up.
 
 ```js
 ws.onclose = (event) => {
@@ -123,7 +112,7 @@ sequenceDiagram
 
     Note over H,G: Create a room
     H->>S: { type: "create", clientId: "host-secret", maxClients: 4 }
-    S->>H: { type: "created", room: "Mu5h6Z", instance: "00bb33ff", region: "fra", index: 0 }
+    S->>H: { type: "created", room: "Mu5h6Z", instance: "00bb33ff", region: "nrt", index: 0 }
 
     Note over H,G: Join a room
     G->>S: { type: "join", clientId: "guest-secret", room: "Mu5h6Z" }
@@ -148,6 +137,7 @@ sequenceDiagram
     G->>S: { type: "join", clientId: "guest-secret", room: "Mu5h6Z" }
     S->>G: { type: "joined", room: "Mu5h6Z", index: 1, peers: [0] }
     S->>G: { type: "state", data: { round: 3 } }
+    S->>H: { type: "peer_joined", index: 1 }
 
     Note over H,G: Host ends the session
     H->>S: { type: "close_room" }
@@ -165,7 +155,7 @@ Each WebSocket message must be a JSON object with a string `type`. The server re
 |------|--------|-------------|
 | `create` | `clientId`, `maxClients`, `url?` | Create a new room. The server assigns the 6-char code. `maxClients` must be a positive safe integer and includes the host. Keep `clientId` private to reclaim your slot. For the optional `url` template, see [Controller URL](#controller-url). |
 | `join` | `clientId`, `room` | Join an existing room. Reusing your prior `clientId` reclaims your slot. |
-| `send` | `data`, `to?` | Send to all peers or a specific peer (`to` is a numeric index). |
+| `send` | `data?`, `to?` | Send to all peers or a specific peer (`to` is a numeric index). |
 | `set_state` | `data` | **Host only** (slot `0`). Retain a single state snapshot, replayed to clients on join/reconnect and pushed live to current peers. `data` is required; `null` is retained and replayed as `null` (a cleared-state signal), not removed. Capped at 16 KiB, counting the UTF-8 bytes of `data` as sent. |
 | `close_room` | — | **Host only** (slot `0`). Delete the room and close every member's socket with code `4001` / `"room closed"`. No ack message; the sender's own `4001` close frame is the confirmation. |
 
@@ -173,13 +163,22 @@ Each WebSocket message must be a JSON object with a string `type`. The server re
 
 | type | fields | description |
 |------|--------|-------------|
-| `created` | `room`, `instance`, `region`, `index`, `url?` | Room created. `index` is your slot id (always `0` for the creator). `instance` identifies the holding machine for cross-instance routing; `region` is a label. `url` appears only if the host passed a template on `create`, filled in for this room. |
-| `joined` | `room`, `index`, `peers[]`, `url?` | Joined room. `index` is your slot id; `peers` lists the other present slot ids. `url` is the resolved controller URL, present only if the host set a template. |
+| `created` | `room`, `instance`, `region`, `index`, `url?` | Room created. `index` is your slot id (always `0` for the creator). `instance` identifies the holding machine for cross-instance routing; `region` is a label. `url` is the resolved [controller URL](#controller-url), if the host set one. |
+| `joined` | `room`, `index`, `peers[]`, `url?` | Joined room. `index` is your slot id; `peers` lists the other present slot ids. `url` as in `created`. |
 | `peer_joined` | `index` | A new peer joined the room |
 | `peer_left` | `index` | A peer disconnected |
-| `message` | `from`, `data` | Relayed message from a peer (`from` is the sender's index) |
+| `message` | `from`, `data?` | Relayed message from a peer (`from` is the sender's index). `data` is absent if the sender omitted it. |
 | `state` | `data` | The host's retained snapshot, sent right after `joined` on (re)join, and on each host update. |
 | `error` | `message` | Error description |
+
+### Close codes
+
+| code | reason | meaning | reconnect? |
+|------|--------|---------|------------|
+| `4000` | `replaced` | A newer connection joined with your `clientId` and took over the slot | No |
+| `4001` | `room closed` | The host closed the room or stayed gone for 2 minutes | No, the room is gone |
+| `1009` | `message too large` | An incoming message exceeded 256 KiB | Yes, without resending that message |
+| `1013` | `slow consumer`, `server busy` or `message timeout` | The connection stalled or the relay is under memory pressure | Yes, with the same `clientId` |
 
 ## Controller URL
 
@@ -193,7 +192,7 @@ ws.send(JSON.stringify({
 // resolves to e.g. "https://play.example.com/Mu5h6Z?instance=00bb33ff"
 ```
 
-`{room}` fills in the code and `{instance}` the holding machine (for pinned reconnects); the host cannot supply these itself, since neither exists until create. The template must be an absolute `https:` URL, at most 512 bytes, free of spaces and control characters, with balanced braces and no other placeholders. Keep `{instance}` in the path or query, not the host, since it is empty on non-Fly single-instance deployments.
+`{room}` fills in the code and `{instance}` the holding machine (for pinned reconnects); the host cannot supply these itself, since neither exists until create. The template must be an absolute `https:` URL, at most 512 bytes, free of spaces and control characters, with balanced braces and no other placeholders. Keep `{instance}` in the path or query, not the host, since it is empty when the relay runs outside Fly without `INSTANCE_ID`.
 
 ## Limits
 
@@ -205,33 +204,15 @@ ws.send(JSON.stringify({
 | Distinct `clientId`s per room over its lifetime | 8,192 | `Room slot limit reached` error |
 | Distinct `clientId`s across all rooms | 262,144 | `Server full` error |
 
-Under memory pressure the relay answers `send` and `set_state` with a `Server busy` error, and it closes a connection that falls behind on reading with `1013`, or drops it if the close frame cannot be written. A `1013` close is retryable: reconnect with the same `clientId`. Known `clientId`s can always reconnect at the slot limits, subject to room capacity.
+Under memory pressure the relay answers `send` and `set_state` with a `Server busy` error, and it closes a connection that falls behind on reading with `1013`, or drops it if the close frame cannot be written. Known `clientId`s can always reconnect at the slot limits, subject to room capacity.
 
 The relay pings a connection after 5 seconds without incoming data and drops it if no reply arrives within another 5. Browsers answer automatically.
 
 The memory budgets behind these limits are in [`src/socket.rs`](src/socket.rs) and [`src/inbound.rs`](src/inbound.rs).
 
-## Docker
-
-```sh
-docker build -t party-sockets .
-docker run --rm -p 3000:3000 party-sockets
-```
-
-The container runs as UID 1001.
-
-## Configuration
-
-| variable | default | description |
-|----------|---------|-------------|
-| `PORT` | `3000` | TCP port to listen on |
-| `INSTANCE_ID` | empty | Machine identifier echoed in the `created` message and `X-Instance-Id` response header |
-| `REGION` | empty | Region label echoed in `created` and `/metrics` |
-| `DASHBOARD_URL` | none | Where `GET /` redirects. Unset → plaintext `rooms` / `clients` snapshot |
-
 ## HTTP API
 
-All HTTP endpoints include `Access-Control-Allow-Origin: *`.
+The JSON endpoints (`/health` and `/room/:code`) include `Access-Control-Allow-Origin: *`.
 
 ### `GET /health`
 
@@ -241,12 +222,12 @@ Liveness probe.
 
 ### `GET /room/:code`
 
-Check whether a room exists on this server. The handling machine's ID is returned in the `X-Instance-Id` response header.
+Look up a room. The handling machine's ID is returned in the `X-Instance-Id` response header.
 
 - **200**, room found: `{ clients: number, maxClients: number, origin: string, url?: string }`
 - **404**, room not found: `{ error: "Room not found" }`
 
-`url` is present only when the host declared a controller-URL template on `create`; it comes back with `{room}`/`{instance}` filled in for this room. See [Controller URL](#controller-url).
+`origin` is the `Origin` header of the connection that created the room, or `unknown` if it sent none. `url` is the resolved [controller URL](#controller-url), if the host set one.
 
 ### `GET /metrics`
 
@@ -265,6 +246,33 @@ All series are labeled with `instance`, `region`, `version`.
 
 **302** to `DASHBOARD_URL` if set; otherwise a plaintext `rooms` / `clients` snapshot for this machine.
 
+## Run
+
+The relay is a single Rust binary that listens on port 3000 by default.
+
+```sh
+cargo build --locked --release
+./target/release/party-sockets
+# or
+PORT=8080 ./target/release/party-sockets
+```
+
+Or with Docker. The container runs as UID 1001.
+
+```sh
+docker build -t party-sockets .
+docker run --rm -p 3000:3000 party-sockets
+```
+
+## Configuration
+
+| variable | default | description |
+|----------|---------|-------------|
+| `PORT` | `3000` | TCP port to listen on |
+| `INSTANCE_ID` | empty | Machine identifier echoed in the `created` message and `X-Instance-Id` response header |
+| `REGION` | empty | Region label echoed in `created` and `/metrics` |
+| `DASHBOARD_URL` | none | Where `GET /` redirects. Unset → plaintext `rooms` / `clients` snapshot |
+
 ## Dashboard
 
 Starter Grafana dashboard at [`ops/grafana-dashboard.json`](ops/grafana-dashboard.json). Import into Grafana with a Prometheus datasource.
@@ -272,7 +280,7 @@ Starter Grafana dashboard at [`ops/grafana-dashboard.json`](ops/grafana-dashboar
 ## Test
 
 ```sh
-# Unit tests, including the local DNS/IPv6 peer probe
+# Unit tests (need IPv6 loopback for the peer discovery tests)
 cargo test --locked
 
 # Black-box tests against the debug binary, run with Bun
@@ -283,33 +291,21 @@ bun test ./tests
 LIVE_URL=https://your-relay.example.com bun test ./tests/live.test.ts
 ```
 
-[The black-box suite](tests/contract.test.ts) talks to the relay only through HTTP, WebSockets and process signals. It starts a fresh process for each test with `PORT`, `INSTANCE_ID` and `REGION` set. Set `RELAY_BIN` to test another executable, and `CONTRACT_SLOW=1` to include the real two-minute host disconnect timeout.
+[The black-box suite](tests/contract.test.ts) starts a fresh relay process for each test. Set `RELAY_BIN` to test another executable, and `CONTRACT_SLOW=1` to include the real two-minute host disconnect timeout.
 
-Use the [live tests](tests/live.test.ts) to verify routing between deployed machines. For load testing, see [`bench/`](bench/README.md).
+The [live tests](tests/live.test.ts) verify routing between deployed Fly machines. They list the machines with the `fly` CLI, which needs auth. Pass `LIVE_MACHINES=id1:region1,id2:region2` to override. Multi-machine tests skip on single-machine deployments. The stale-instance test uses a retired machine ID for the default Fly app, `party-sockets`. For another app, set `FLY_APP_NAME`. The stale-instance test then skips unless `LIVE_STALE_INSTANCE` names a retired machine of that app.
 
-## Kubernetes preview
+For load testing, see [`bench/`](bench/README.md).
 
-After tests pass on `main`, CI publishes
-`ghcr.io/tim4724/party-sockets:sha-<short SHA>` for Linux amd64.
-The self-hosted runner rolls out `party-sockets-dev` at
-`wss://ws-dev.paperballoon.games`. Check the deployed image and
-[`/health`](https://ws-dev.paperballoon.games/health) after rollout.
+## Deployment
 
-## Fly deployment
-
-Numeric release tags deploy the versioned GHCR image to Fly one Machine at a
-time. Keep the version in `Cargo.toml` and `Cargo.lock` in sync with the tag,
-since `/metrics` reports it.
-
-Releases up to `2.3.3` ran on Bun. To roll back to that runtime, deploy
-`ghcr.io/tim4724/party-sockets:2.3.3` with `flyctl deploy --image`. Its
-source is at the `2.3.3` tag.
+[CI](.github/workflows/deploy.yml) deploys `main` to a [Kubernetes preview](k8s/ws-dev.yaml) at `wss://ws-dev.paperballoon.games` and numeric release tags to Fly, one Machine at a time. Keep the version in `Cargo.toml` and `Cargo.lock` in sync with the tag, since `/metrics` reports it.
 
 On [Fly.io](https://fly.io) the platform-injected env vars unlock cross-instance and cross-region routing. None are required outside Fly.
 
 | variable | role |
 |----------|------|
-| `FLY_APP_NAME` | Enables Fly replay routing, DNS-based peer discovery and the default `DASHBOARD_URL` |
+| `FLY_APP_NAME` | Enables Fly replay routing, DNS-based peer discovery and a default `DASHBOARD_URL` (Fly's hosted Grafana for the app) |
 | `FLY_MACHINE_ID` | Fallback for `INSTANCE_ID` |
 | `FLY_REGION` | Fallback for `REGION` |
 
@@ -321,34 +317,12 @@ When deployed across multiple machines behind one anycast hostname, the upgrade 
 // Pin to a known instance + room (from a previous `created` response)
 new WebSocket("wss://your-relay.fly.dev/Mu5h6Z?instance=00bb33ff");
 
-// Manual code entry: server reads /<code> from the path. Room codes encode
-// their home region in the top 5 bits, so the receiving machine fly-replays
-// directly to that region. Within the home region, peers probe each other
-// over internal DNS to find the machine actually holding the room.
+// Manual code entry: the relay routes by the room code in the path
 new WebSocket("wss://your-relay.fly.dev/Mu5h6Z");
 ```
 
-Each peer probe includes the target's `?instance=` pin so a miss returns a local 404 without further probes. Without `FLY_APP_NAME`, the server ignores routing hints and handles all requests locally, even when `INSTANCE_ID` and `REGION` are set.
+Room codes carry their home region. When `FLY_APP_NAME` is set and the region appears in [`src/protocol.rs`](src/protocol.rs), the top 5 bits of the code encode the region index, so any machine can fly-replay a `/<code>` or `/room/<code>` request to the home region. There, machines probe each other over internal DNS to find the one holding the room. Otherwise the full 35-bit space is random and region routing is skipped.
 
-DNS and sibling probes share a single three-second deadline and look up
-only private IPv6 addresses. Known owner pins bypass discovery. A replay
-destination must contain only ASCII letters, digits and hyphens.
+Without `FLY_APP_NAME`, the server ignores routing hints and handles all requests locally, even when `INSTANCE_ID` and `REGION` are set. On Fly, a pin takes precedence over the room code. It may contain only ASCII letters, digits and hyphens, or the relay answers 400 instead of replaying.
 
 When a pin points to a retired machine and Fly falls back to the relay, HTTP requests receive a 302 redirect with `instance` removed. WebSocket upgrades proceed locally, so a client can receive "Room not found" on join. Fly can reject malformed machine IDs before fallback.
-
-### Room code region encoding
-
-When `FLY_APP_NAME` is set and the region appears in [`src/protocol.rs`](src/protocol.rs), the top 5 bits of the room code encode the region index so any peer can route a `/<code>` or `/room/<code>` request directly to the home region. Otherwise the full 35-bit space is random and region routing is skipped.
-
-Keep retired entries in the region table. Their positions are part of the
-room-code format across rolling deployments.
-
-### Dashboard default
-
-When `FLY_APP_NAME` is set, `DASHBOARD_URL` defaults to Fly's hosted Grafana for the app.
-
-### Live tests
-
-The live tests pull machines from `flyctl` automatically (requires `fly` CLI and auth). Pass `LIVE_MACHINES=id1:region1,id2:region2` to override. Multi-machine tests skip on single-machine deployments.
-
-The stale-instance test uses a retired machine ID for the default Fly app, `party-sockets`. Set `LIVE_STALE_INSTANCE` to override it. For another app, set `FLY_APP_NAME` and supply a retired ID from that app or the stale-instance test will skip.

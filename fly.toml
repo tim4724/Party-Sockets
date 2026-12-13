@@ -3,7 +3,7 @@ primary_region = "fra"
 
 # Give the relay's drain logic up to 5 min to let active games finish before
 # forced shutdown. Empty machines stop instantly because drain exits as soon
-# as rooms.size = 0.
+# as no rooms remain.
 kill_timeout = 300
 
 [http_service]
