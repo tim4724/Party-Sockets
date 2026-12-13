@@ -7,6 +7,7 @@ primary_region = "fra"
 kill_timeout = 300
 
 [build]
+  dockerfile = "Dockerfile.rust"
 
 [env]
   PORT = "3000"
@@ -23,10 +24,7 @@ kill_timeout = 300
     soft_limit = 50
     hard_limit = 2000
 
-  # Gate fly-proxy routing on the app actually being ready. Bun binds port 3000
-  # in ~900ms; 3s grace gives a comfortable margin and avoids the PC01
-  # "instance refused connection" race we saw on cold-start. During the grace
-  # window, fly-proxy routes to the warm sibling instead.
+  # Allow the relay to bind port 3000 before checking cold-start readiness.
   [[http_service.checks]]
     interval     = "10s"
     timeout      = "2s"
@@ -42,11 +40,8 @@ kill_timeout = 300
 
 [deploy]
   strategy = "rolling"
-  # Default is 0.33 (≈5 of 14 simultaneously), which created a wake stampede on
-  # the 2.0.2 deploy: all fra/iad machines lease-locked at once, so user
-  # requests fell back cross-region to whichever distant machine had finished
-  # its turn (SYD). Serial rollout means at most 1 machine is mid-restart;
-  # the other 13 stay proxy-wakeable for incoming traffic throughout.
+  # Keep a sibling available in each region during the serial rollout.
+  # Concurrent restarts caused cross-region fallback on the 2.0.2 deploy.
   max_unavailable = 1
   # Default 5m equals kill_timeout exactly, so flyctl bails right when drain
   # finishes and before restart begins. 10m gives drain (5m max) + restart +

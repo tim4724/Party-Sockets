@@ -13,10 +13,10 @@ Minimal WebSocket relay server for party games. Clients share rooms and exchange
 
 ## Run
 
-Pushes to `main` build the [Rust relay](src/main.rs) for the Kubernetes preview.
-Release tags still build Bun for Fly.io production. Both listen on port 3000 by
-default. See [the resource comparison](bench/README.md) for measurements and
-the implications of Fly's shared CPU quota.
+The [Rust relay](src/main.rs) runs in Kubernetes preview and Fly.io production.
+Bun remains available for compatibility tests and local comparisons.
+Both listen on port 3000 by default. See [the resource comparison](bench/README.md)
+for measurements and the implications of Fly's shared CPU quota.
 
 ```sh
 # Rust on Linux or macOS with a current stable toolchain
@@ -348,12 +348,18 @@ The self-hosted runner rolls out `party-sockets-dev` at
 `wss://ws-dev.paperballoon.games`. Check the deployed image and
 [`/health`](https://ws-dev.paperballoon.games/health) after rollout.
 
-Release tags continue to publish the Bun `Dockerfile` for Fly. The preview
-uses a separate tag so tagging the same commit leaves its image intact.
-To revert a preview, restore the previous image in the `party-sockets-dev`
-deployment and revert the workflow selection before the next push to `main`.
+Preview images have separate SHA tags so releasing the same commit leaves
+the preview image intact.
 
 ## Fly deployment
+
+Starting with `2.4.0`, numeric release tags build `Dockerfile.rust` and deploy
+the versioned GHCR image to Fly one Machine at a time. Keep `Cargo.toml`,
+`Cargo.lock` and `package.json` in sync with the tag for metrics. The
+`latest` image also switches to Rust. Check the [Rust message limits](#rust-resource-limits)
+before upgrading.
+The last Bun release is `ghcr.io/tim4724/party-sockets:2.3.3`. To roll back
+the runtime, deploy that exact image with `flyctl deploy --image`.
 
 On [Fly.io](https://fly.io) the platform-injected env vars unlock cross-instance and cross-region routing. None are required outside Fly.
 

@@ -105,8 +105,8 @@ was 65.32–65.55 MiB for Bun and 19.80–19.86 MiB for Rust.
 
 ## Deployment recommendation
 
-Keep the existing 256 MiB allocation and the soft limit of 50 while testing
-the Rust image in staging. The hard limit of 2,000 is a connection ceiling.
+Keep the 256 MiB allocation and the soft limit of 50 for the Rust rollout.
+The hard limit of 2,000 is a connection ceiling.
 Sustained game traffic can consume the shared CPU budget far earlier. Even at
 48 clients, p99 rose once bursts were disabled. Benchmark real game update
 rates, payloads and regional traffic before changing the limits. Monitor

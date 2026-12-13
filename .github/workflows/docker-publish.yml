@@ -45,10 +45,10 @@ jobs:
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          file: ${{ github.ref == 'refs/heads/main' && 'Dockerfile.rust' || 'Dockerfile' }}
+          file: Dockerfile.rust
           push: true
           platforms: ${{ inputs.platforms }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ github.ref == 'refs/heads/main' && 'rust' || 'bun' }}
-          cache-to: type=gha,mode=max,scope=${{ github.ref == 'refs/heads/main' && 'rust' || 'bun' }}
+          cache-from: type=gha,scope=rust
+          cache-to: type=gha,mode=max,scope=rust

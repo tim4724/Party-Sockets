@@ -136,6 +136,40 @@ describe.skipIf(!LIVE)("live", () => {
     expect((await peerLeft).index).toBe(joined.index);
   });
 
+  test("reconnecting a guest restores the slot and retained state", async () => {
+    const host = track(await connect());
+    const created = waitForType(host, "created");
+    sendMsg(host, { type: "create", clientId: crypto.randomUUID(), maxClients: 2 });
+    const { instance, room } = await created;
+    const join = { type: "join", room, clientId: crypto.randomUUID() };
+    const guest = track(await connect(instance));
+    const first = waitForType(guest, "joined");
+    sendMsg(guest, join);
+    const { index } = await first;
+    expect(index).toBe(1);
+
+    const state = { round: 3, marker: rand() };
+    const live = waitForType(guest, "state");
+    sendMsg(host, { type: "set_state", data: state });
+    expect((await live).data).toEqual(state);
+    const left = waitForType(host, "peer_left");
+    guest.close();
+    expect((await left).index).toBe(index);
+
+    const back = track(await connect(instance, `/${room}`));
+    const joined = waitForType(back, "joined");
+    const replay = waitForType(back, "state");
+    sendMsg(back, join);
+    expect((await joined).index).toBe(index);
+    expect((await replay).data).toEqual(state);
+    const input = waitForType(host, "message");
+    sendMsg(back, { type: "send", to: 0, data: state.marker });
+    expect(await input).toEqual({ type: "message", from: index, data: state.marker });
+    const closed = new Promise<number>(resolve => back.onclose = e => resolve(e.code));
+    sendMsg(host, { type: "close_room" });
+    expect(await closed).toBe(4001);
+  }, 15000);
+
   test.skipIf(!STALE_INSTANCE)("stale ?instance= redirects to an unpinned health check", async () => {
     const pinned = new URL(`${HTTP_URL}/health`);
     pinned.searchParams.set("instance", STALE_INSTANCE);
