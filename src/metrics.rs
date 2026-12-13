@@ -33,26 +33,6 @@ fn escape(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn heap_bytes() -> usize {
-    // SAFETY: mallinfo2 has no arguments and returns a snapshot by value.
-    let stats = unsafe { libc::mallinfo2() };
-    stats.uordblks + stats.hblkhd
-}
-#[cfg(target_os = "macos")]
-fn heap_bytes() -> usize {
-    let mut stats = std::mem::MaybeUninit::uninit();
-    // SAFETY: a null zone queries all zones and initializes the output struct.
-    unsafe {
-        libc::malloc_zone_statistics(std::ptr::null_mut(), stats.as_mut_ptr());
-        stats.assume_init().size_in_use
-    }
-}
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-fn heap_bytes() -> f64 {
-    f64::NAN
-}
-
 pub fn render(cfg: &Config, relay: &Relay) -> String {
     let mut out = String::new();
     let mut clients = 0;
@@ -173,24 +153,6 @@ pub fn render(cfg: &Config, relay: &Relay) -> String {
             }
         }
     }
-    metric!(
-        "process_resident_memory_bytes",
-        "gauge",
-        "Resident memory size",
-        memory_stats::memory_stats().map_or(0, |m| m.physical_mem)
-    );
-    metric!(
-        "process_heap_used_bytes",
-        "gauge",
-        "Allocated heap bytes",
-        heap_bytes()
-    );
-    metric!(
-        "process_uptime_seconds",
-        "counter",
-        "Process uptime",
-        relay.started.elapsed().as_secs_f64()
-    );
     out
 }
 

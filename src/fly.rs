@@ -5,7 +5,6 @@ use hickory_resolver::proto::rr::RData;
 use http_body_util::Empty;
 use hyper::{Request, client::conn::http1};
 use hyper_util::rt::TokioIo;
-use once_cell as _;
 use std::time::Duration;
 use tokio::{net::TcpStream, time::timeout};
 

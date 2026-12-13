@@ -117,6 +117,8 @@ test("malformed requests return errors and leave the socket usable", async () =>
     client.send({ type: "create", clientId: "a", maxClients });
     await client.error("maxClients must be a positive safe integer");
   }
+  client.ws.send('{"type":"create","clientId":"a","maxClients":2.0}');
+  await client.error("maxClients must be a positive safe integer");
   client.send({ type: "create", clientId: "a", maxClients: Number.MAX_SAFE_INTEGER });
   const created = await client.next();
   expect(created.type).toBe("created");
@@ -195,10 +197,12 @@ test("in-room envelope errors, ordered bursts and long text frames", async () =>
     host.send({ type: "send", to: 1, data });
     await guest.receive({ type: "message", from: 0, data });
   }
-  // The target may be any JSON number that evaluates to a safe integer.
-  for (const to of ["1", "1.0", "1e0"]) {
-    host.ws.send(`{"type":"send","to":${to},"data":"line\\n\\\"quoted\\\""}`);
-    await guest.receive({ type: "message", from: 0, data: 'line\n"quoted"' });
+  host.ws.send(String.raw`{"type":"send","to":1,"data":"line\n\"quoted\""}`);
+  await guest.receive({ type: "message", from: 0, data: 'line\n"quoted"' });
+  // The target must be written as a plain JSON integer.
+  for (const to of ["1.0", "1e0", "-0"]) {
+    host.ws.send(`{"type":"send","to":${to},"data":null}`);
+    await host.error("Target peer not found");
   }
   host.send({ type: "send", to: 1 });
   await guest.receive({ type: "message", from: 0 });
@@ -330,7 +334,7 @@ test("16 KiB includes serialized UTF-8 quotes and failed updates preserve retain
   await guest.receive({ type: "state", data });
 });
 
-test("snapshot size follows JSON serialization and unusual valid payloads replay", async () => {
+test("snapshot size counts the bytes sent and unusual valid payloads replay", async () => {
   const relay = await start();
   const { host, join } = await create(relay);
   const guest = await join("guest", 1, [0]);
@@ -338,7 +342,7 @@ test("snapshot size follows JSON serialization and unusual valid payloads replay
   const deep = "[".repeat(200) + "0" + "]".repeat(200);
   for (const raw of [
     '{"b":1,"a":2.0,"c":1e2}',
-    "[" + "1.0,".repeat(5000) + "0]",
+    "[" + "1e20,".repeat(800) + "0]",
     '"\\ud800"',
     deep,
   ]) {
@@ -347,8 +351,8 @@ test("snapshot size follows JSON serialization and unusual valid payloads replay
     expect(state.type).toBe("state");
     expect(JSON.stringify(state.data)).toBe(JSON.stringify(JSON.parse(raw)));
   }
-  // 1e20 expands to 21 digits in JSON.stringify, exceeding 16 KiB here.
-  host.ws.send('{"type":"set_state","data":[' + "1e20,".repeat(800) + "0]}");
+  // 20 KiB as sent, although JSON.stringify would shorten each 1.0 to 1.
+  host.ws.send('{"type":"set_state","data":[' + "1.0,".repeat(5000) + "0]}");
   await host.error("State too large");
   const late = await join("late", 2, [0, 1]);
   expect(JSON.stringify((await late.next()).data)).toBe(deep);

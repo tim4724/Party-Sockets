@@ -14,7 +14,7 @@ use percent_encoding::percent_decode_str;
 use relay::Relay;
 use std::{cell::RefCell, convert::Infallible, env, rc::Rc, time::Duration};
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     signal::unix::{SignalKind, signal},
     task::{LocalSet, spawn_local},
     time::{Instant, interval},
@@ -220,6 +220,23 @@ async fn route(app: Rc<App>, mut req: Request<Incoming>) -> Response {
     res
 }
 
+fn serve_http(app: Rc<App>, stream: TcpStream) {
+    let _ = stream.set_nodelay(true);
+    spawn_local(async move {
+        let service = service_fn(move |req| {
+            let app = app.clone();
+            async move { Ok::<_, Infallible>(route(app, req).await) }
+        });
+        let _ = http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(Duration::from_secs(10))
+            .max_buf_size(32768)
+            .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades()
+            .await;
+    });
+}
+
 async fn run() -> std::io::Result<()> {
     let mut cfg = Config::load();
     // A Kubernetes pod can run with IPv6 disabled. Prefer dual-stack
@@ -257,26 +274,18 @@ async fn run() -> std::io::Result<()> {
             _ = tick.tick() => {
                 let mut relay = app.relay.borrow_mut();
                 // Let pending terminal WebSocket frames reach their sockets.
-                if relay.draining && relay.rooms.is_empty() && relay.queued.drained() { return Ok(()); }
+                if relay.draining && relay.rooms.is_empty() && relay.queued.drained() {
+                    return Ok(());
+                }
                 relay.expire(Instant::now());
             }
-            accepted = listener.accept() => {
-                let (stream,_) = match accepted {
-                    Ok(pair) => pair,
-                    Err(e) => { eprintln!("accept failed: {e}"); tokio::time::sleep(Duration::from_millis(50)).await; continue; }
-                };
-                let _ = stream.set_nodelay(true);
-                let state = app.clone();
-                spawn_local(async move {
-                    let service = service_fn(move |req| {
-                        let app = state.clone();
-                        async move { Ok::<_,Infallible>(route(app,req).await) }
-                    });
-                    let _ = http1::Builder::new().timer(TokioTimer::new())
-                        .header_read_timeout(Duration::from_secs(10)).max_buf_size(32768)
-                        .serve_connection(TokioIo::new(stream),service).with_upgrades().await;
-                });
-            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => serve_http(app.clone(), stream),
+                Err(e) => {
+                    eprintln!("accept failed: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
         }
     }
 }

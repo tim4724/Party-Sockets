@@ -157,7 +157,7 @@ sequenceDiagram
 
 ## Protocol reference
 
-Each WebSocket message must be a JSON object with a string `type`. The server returns an `error` for malformed messages and keeps the connection open.
+Each WebSocket message must be a JSON object with a string `type`. The server returns an `error` for malformed messages and keeps the connection open. Write `maxClients` and `to` as plain JSON integers such as `4`, not `4.0` or `4e0`.
 
 ### Client → Server
 
@@ -166,7 +166,7 @@ Each WebSocket message must be a JSON object with a string `type`. The server re
 | `create` | `clientId`, `maxClients`, `url?` | Create a new room. The server assigns the 6-char code. `maxClients` must be a positive safe integer and includes the host. Keep `clientId` private to reclaim your slot. For the optional `url` template, see [Controller URL](#controller-url). |
 | `join` | `clientId`, `room` | Join an existing room. Reusing your prior `clientId` reclaims your slot. |
 | `send` | `data`, `to?` | Send to all peers or a specific peer (`to` is a numeric index). |
-| `set_state` | `data` | **Host only** (slot `0`). Retain a single state snapshot, replayed to clients on join/reconnect and pushed live to current peers. `data` is required; `null` is retained and replayed as `null` (a cleared-state signal), not removed. Capped at 16 KiB (UTF-8 bytes of the serialized payload). |
+| `set_state` | `data` | **Host only** (slot `0`). Retain a single state snapshot, replayed to clients on join/reconnect and pushed live to current peers. `data` is required; `null` is retained and replayed as `null` (a cleared-state signal), not removed. Capped at 16 KiB, counting the UTF-8 bytes of `data` as sent. |
 | `close_room` | — | **Host only** (slot `0`). Delete the room and close every member's socket with code `4001` / `"room closed"`. No ack message; the sender's own `4001` close frame is the confirmation. |
 
 ### Server → Client
@@ -256,7 +256,6 @@ The server exposes these metrics in Prometheus text format.
 - `party_sockets_clients_by_origin` / `party_sockets_rooms_by_origin` show live counts for up to 100 origins ranked by connected clients.
 - `party_sockets_connections_total` / `party_sockets_rooms_created_total` keep individual counters for the first 100 origins to open a WebSocket in each process. Even a short connection reserves its label until restart. This keeps historical counts stable as live traffic changes.
 - `party_sockets_origins_tracked` reports how many origins have individual counters.
-- `process_resident_memory_bytes`, `process_heap_used_bytes` and `process_uptime_seconds` report process health.
 
 Each per-origin metric groups remaining origins under `__other__`. The origins in this group can differ between gauges and counters.
 

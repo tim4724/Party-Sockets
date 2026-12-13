@@ -4,7 +4,7 @@ use crate::{
     protocol::{controller, room_code},
     socket::{Backlog, Peer, Text},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,26 +15,13 @@ use std::{
 };
 use tokio::time::Instant;
 
+#[derive(Default)]
 pub struct Relay {
     pub rooms: HashMap<String, Room>,
     pub counters: Counters,
     pub draining: bool,
     pub queued: Rc<Backlog>,
-    pub started: Instant,
     slots: usize,
-}
-
-impl Default for Relay {
-    fn default() -> Self {
-        Self {
-            started: Instant::now(),
-            rooms: HashMap::new(),
-            counters: Counters::default(),
-            draining: false,
-            queued: Rc::default(),
-            slots: 0,
-        }
-    }
 }
 
 pub struct Room {
@@ -97,16 +84,9 @@ type ClientKey = [u8; 32];
 const MAX_ROOM_SLOTS: usize = 8192;
 const MAX_SLOTS: usize = 262_144; // 32 MiB at 128 bytes per map entry
 
+// Only a plain JSON integer, so 1.0 and 1e0 are rejected.
 fn integer(raw: &RawValue) -> Option<u64> {
-    // Decimal slot IDs dominate. Also accept integral JSON floats and exponents.
-    raw.get()
-        .parse::<u64>()
-        .ok()
-        .filter(|n| *n <= 9_007_199_254_740_991)
-        .or_else(|| {
-            let n = serde_json::from_str::<f64>(raw.get()).ok()?;
-            (n.fract() == 0. && (0.0..=9_007_199_254_740_991.).contains(&n)).then_some(n as u64)
-        })
+    raw.get().parse().ok().filter(|n| *n < 1 << 53)
 }
 
 #[derive(Deserialize)]
@@ -170,43 +150,6 @@ fn envelope(input: &str) -> Result<Envelope<'_>, &'static str> {
     }
 }
 
-// The limit applies to JSON.stringify(data), not whitespace or the
-// sender's numeric spelling. In particular 1.0 counts as one byte.
-fn snapshot_json(value: &Value) -> String {
-    struct JsNumbers;
-    impl serde_json::ser::Formatter for JsNumbers {
-        fn write_f64<W: ?Sized + std::io::Write>(
-            &mut self,
-            w: &mut W,
-            n: f64,
-        ) -> std::io::Result<()> {
-            w.write_all(ryu_js::Buffer::new().format_finite(n).as_bytes())
-        }
-        fn write_i64<W: ?Sized + std::io::Write>(
-            &mut self,
-            w: &mut W,
-            n: i64,
-        ) -> std::io::Result<()> {
-            self.write_f64(w, n as f64)
-        }
-        fn write_u64<W: ?Sized + std::io::Write>(
-            &mut self,
-            w: &mut W,
-            n: u64,
-        ) -> std::io::Result<()> {
-            self.write_f64(w, n as f64)
-        }
-    }
-    let mut output = Vec::new();
-    value
-        .serialize(&mut serde_json::Serializer::with_formatter(
-            &mut output,
-            JsNumbers,
-        ))
-        .unwrap();
-    String::from_utf8(output).unwrap()
-}
-
 impl Relay {
     pub fn message(&mut self, cfg: &Config, peer: &Rc<Peer>, slot: &mut Option<Slot>, input: &str) {
         // A read already pending in select! may win after another task has
@@ -260,13 +203,8 @@ impl Relay {
         let Some(raw) = data else {
             return peer.error("State data is required");
         };
-        // Only authorized snapshots need a tree for JS number formatting.
-        // RawValue already validated deeply nested JSON and lone surrogates
-        // which Value cannot represent. Preserve those as before.
-        let compact = serde_json::from_str::<Value>(raw.get())
-            .ok()
-            .map(|v| snapshot_json(&v));
-        let data = compact.as_deref().unwrap_or(raw.get());
+        // Retained and replayed exactly as the host sent it, like `send`.
+        let data = raw.get();
         if data.len() > 16384 {
             return peer.error("State too large");
         }
