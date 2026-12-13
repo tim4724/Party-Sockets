@@ -12,9 +12,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM
 case "${MODE:-burst}" in
-  burst|churn|controllers) quota=80000 ;;
-  baseline) quota=5000 ;;
-  *) echo "Use MODE=baseline, MODE=burst, MODE=controllers or MODE=churn" >&2; exit 1 ;;
+  burst|churn|controllers|four) quota=80000 ;;
+  baseline|four-baseline) quota=5000 ;;
+  *) echo "Use MODE=baseline, burst, controllers, four, four-baseline or churn" >&2; exit 1 ;;
 esac
 for impl in ${IMPLEMENTATIONS:-bun rust}; do
   server=$(docker run --network none --cpu-period=80000 --cpu-quota="$quota" --memory=256m --memory-swap=256m \

@@ -1,13 +1,15 @@
 # Party-Sockets on one shared CPU
 
-See [the Frankfurt measurements](fly.md) for the CPU tests on Fly and
-[the preview latency check](#kubernetes-preview-latency-check) for the
-subsequent Rust changes.
+See the [four-player Fly measurements](fly-four.md) for Rust versus Bun,
+the [fallback comparison](fly-four.md#rust-websocket-fallback)
+for the revised Rust relay and the [earlier Fly tests](fly.md) for larger rooms.
 
 Run from the repository root with Docker and cgroup v2.
 
 ```sh
 sh bench/compare.sh
+MODE=four sh bench/compare.sh
+MODE=four-baseline sh bench/compare.sh
 MODE=baseline sh bench/compare.sh
 MODE=churn sh bench/compare.sh
 MODE=controllers sh bench/compare.sh
@@ -16,21 +18,33 @@ MODE=controllers sh bench/compare.sh
 The driver builds both images locally. Each server runs alone with 256 MiB,
 swap disabled and an isolated loopback interface. The load generator runs in
 a separate container outside the server's quota. It checks room identity,
-per-sender sequence numbers and total deliveries. It exits on a broken
+recipients, per-sender sequence numbers and total deliveries. It exits on a broken
 connection, missing delivery or unexpected protocol message.
 
 [Fly's CPU quota documentation](https://docs.fly.io/machines/cpu-performance)
 gives one shared vCPU 5 ms every 80 ms, with a credit balance for bursting.
-The default run allows a whole CPU. The baseline run enforces 5 ms per 80 ms
-throughout. These model the two extremes. Neither simulates credit accumulation,
-host contention, proxy routing or player networks.
+The default run allows a whole CPU. Both baseline modes enforce 5 ms per
+80 ms throughout. These model the two extremes. Neither simulates credit
+accumulation, host contention, proxy routing or player networks. Set
+`SECONDS_PER_CASE` to a positive integer to change the default five seconds
+per workload.
 
-Each room has eight players. All eight send a small JSON controller update
+## Four-player workloads
+
+`four` and `four-baseline` stagger four senders across each tick. First,
+four players broadcast to the other three at 30 and 60 Hz. Next, four
+controllers send only to a separate host at 30 and 60 Hz. Finally, ten
+rooms with four controllers and a host each run at 30 Hz. The driver
+compares sending only to the host with broadcasting to all four peers.
+The host sends no game traffic in these five-connection rooms.
+
+## Eight-player workloads
+
+All eight players send a small JSON controller update
 per tick. Targeted messages go to the next player. Broadcasts go to seven
 recipients. Rooms are staggered within each tick. The small test uses 48
 connections, close to the configured soft limit of 50. The large test uses
-the configured hard limit of 2,000. Set `SECONDS_PER_CASE` to a positive
-integer to change the default five seconds per workload.
+the configured hard limit of 2,000.
 
 The controllers mode tests 48 players at 30 Hz twice. The grouped workload
 sends the eight updates for each room together. The spread workload spaces
