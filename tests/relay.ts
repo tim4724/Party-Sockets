@@ -1,11 +1,13 @@
-import { afterEach, expect } from "bun:test";
+import { expect } from "bun:test";
 import { createServer } from "node:net";
 
 const host = "127.0.0.1";
 const sockets = new Set<WebSocket>();
 let child: Bun.Subprocess | undefined;
 
-afterEach(async () => {
+// Each test file registers this itself: hooks are scoped to the file, but
+// this module is evaluated once per run.
+export async function cleanup() {
   for (const ws of sockets) ws.close();
   sockets.clear();
   if (child) {
@@ -13,9 +15,9 @@ afterEach(async () => {
     await child.exited;
     child = undefined;
   }
-});
+}
 
-// Let the OS choose a port. A candidate only needs to support PORT, with
+// Let the OS choose a port. The relay only needs to support PORT, with
 // no special startup log format or control endpoint.
 async function freePort(): Promise<number> {
   const listener = createServer();
@@ -33,9 +35,8 @@ async function freePort(): Promise<number> {
 export async function start(extraEnv: Record<string, string> = {}) {
   const port = await freePort();
   const base = `${host}:${port}`;
-  const binary = process.env.RELAY_BIN;
-  if (binary === "") throw new Error("RELAY_BIN must point to a server executable");
-  const proc = Bun.spawn(binary ? [binary] : [process.execPath, `${import.meta.dir}/../server.ts`], {
+  const binary = process.env.RELAY_BIN || `${import.meta.dir}/../target/debug/party-sockets`;
+  const proc = Bun.spawn([binary], {
     env: {
       PATH: process.env.PATH, PORT: String(port), INSTANCE_ID: "relay-1", REGION: "fra",
       ...extraEnv,
@@ -49,9 +50,7 @@ export async function start(extraEnv: Record<string, string> = {}) {
     return fetch(`http://${base}${path}`, { headers, redirect: "manual", signal: AbortSignal.timeout(1500) });
   }
   function connect(path = "/") {
-    const ws = new WebSocket(`ws://${base}${path}`, { headers: { Origin: "https://game.example" } });
-    sockets.add(ws);
-    return openClient(ws);
+    return openClient(new WebSocket(`ws://${base}${path}`, { headers: { Origin: "https://game.example" } }));
   }
 
   const deadline = Date.now() + 3000;
@@ -72,7 +71,8 @@ export async function start(extraEnv: Record<string, string> = {}) {
 
 // Buffer from the moment we connect. Checking the very next event catches
 // stray broadcasts and preserves ordering even if joined + state arrive together.
-async function openClient(ws: WebSocket) {
+export async function openClient(ws: WebSocket) {
+  sockets.add(ws);
   type Frame = { data: unknown } | { code: number; reason: string };
   const events = new ReadableStream<Frame>({
     start(controller) {

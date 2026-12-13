@@ -2,14 +2,10 @@ name: Build Docker Image
 
 on:
   workflow_call:
-    inputs:
-      platforms:
-        type: string
-        default: linux/amd64,linux/arm64
     outputs:
-      image_tag:
-        description: Image tag that was built
-        value: ${{ jobs.build.outputs.image_tag }}
+      image:
+        description: Image reference that was built
+        value: ${{ jobs.build.outputs.image }}
 
 jobs:
   build:
@@ -19,11 +15,9 @@ jobs:
       contents: read
       packages: write
     outputs:
-      image_tag: ${{ steps.meta.outputs.version }}
+      image: ${{ steps.image.outputs.ref }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
@@ -40,15 +34,18 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=${{ github.ref == 'refs/heads/main' && 'rust-sha-' || 'sha-' }}
+            # Releases skip the SHA tag so they never replace a preview image.
+            type=sha,enable=${{ github.ref_type == 'branch' }}
+
+      # ghcr.io requires a lowercase repository name.
+      - id: image
+        run: echo "ref=ghcr.io/${GITHUB_REPOSITORY,,}:${{ steps.meta.outputs.version }}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          file: Dockerfile.rust
           push: true
-          platforms: ${{ inputs.platforms }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=rust
-          cache-to: type=gha,mode=max,scope=rust
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -13,22 +13,13 @@ Minimal WebSocket relay server for party games. Clients share rooms and exchange
 
 ## Run
 
-The [Rust relay](src/main.rs) runs in Kubernetes preview and Fly.io production.
-Bun remains available for compatibility tests and local comparisons.
-Both listen on port 3000 by default. See [the resource comparison](bench/README.md)
-for measurements and the implications of Fly's shared CPU quota.
+The relay is a single Rust binary that listens on port 3000 by default.
 
 ```sh
-# Rust on Linux or macOS with a current stable toolchain
 cargo build --locked --release
 ./target/release/party-sockets
-```
-
-```sh
-# Bun
-bun run server.ts
 # or
-PORT=8080 bun run server.ts
+PORT=8080 ./target/release/party-sockets
 ```
 
 ## Usage
@@ -204,52 +195,30 @@ ws.send(JSON.stringify({
 
 `{room}` fills in the code and `{instance}` the holding machine (for pinned reconnects); the host cannot supply these itself, since neither exists until create. The template must be an absolute `https:` URL, at most 512 bytes, free of spaces and control characters, with balanced braces and no other placeholders. Keep `{instance}` in the path or query, not the host, since it is empty on non-Fly single-instance deployments.
 
+## Limits
+
+| limit | value | when exceeded |
+|-------|-------|---------------|
+| Incoming message, including the JSON envelope | 256 KiB | Close `1009` / `"message too large"` |
+| Retained `set_state` data | 16 KiB | `State too large` error |
+| Time to finish sending a message larger than 4 KiB | 10 seconds | Close `1013` |
+| Distinct `clientId`s per room over its lifetime | 8,192 | `Room slot limit reached` error |
+| Distinct `clientId`s across all rooms | 262,144 | `Server full` error |
+
+Under memory pressure the relay answers `send` and `set_state` with a `Server busy` error, and it closes a connection that falls behind on reading with `1013`, or drops it if the close frame cannot be written. A `1013` close is retryable: reconnect with the same `clientId`. Known `clientId`s can always reconnect at the slot limits, subject to room capacity.
+
+The relay pings a connection after 5 seconds without incoming data and drops it if no reply arrives within another 5. Browsers answer automatically.
+
+The memory budgets behind these limits are in [`src/socket.rs`](src/socket.rs) and [`src/inbound.rs`](src/inbound.rs).
+
 ## Docker
 
 ```sh
 docker build -t party-sockets .
-docker run -p 3000:3000 -e PORT=3000 party-sockets
-
-# Rust image, running as UID 1001
-docker build -f Dockerfile.rust -t party-sockets-rust .
-docker run --rm --cpus=1 --memory=256m -p 3000:3000 party-sockets-rust
+docker run --rm -p 3000:3000 party-sockets
 ```
 
-### Rust resource limits
-
-The relay runs one Tokio event loop and shares encoded WebSocket frames across
-recipients. Each socket starts with a 512-byte read buffer. Rust limits
-each incoming frame and reassembled message to **256 KiB**, including the
-JSON envelope. Oversized messages trigger close code `1009`. When migrating
-from Bun or earlier Rust builds with a 16 MiB limit, check the size of
-custom signaling messages. The snapshot limit is 16 KiB after serialization.
-
-Each connection has a 4 KiB allowance for unfinished input. Beyond that,
-a 16 MiB shared budget tracks incoming wire bytes until the message is
-complete. A message has ten seconds to finish once it starts using that
-budget. Pings and pongs do not extend the deadline. Exceeding the budget
-or the deadline triggers close code `1013` when a close frame can be sent. These
-budgets exclude allocator overhead, read-ahead and unused buffer capacity.
-
-The 32 MiB outbound budget counts a shared payload once and includes an
-allowance for each queued reference. The server reserves 1 MiB for control
-messages. When a send or state update would exceed the remaining budget,
-the sender receives `Server busy`. Once a socket blocks, adding more than
-256 queued frames or 256 KiB can close it with code `1013`. Five seconds
-without write progress drops the connection, possibly without a close
-frame. Once a close is requested, the relay allows at most five seconds
-to finish writing, even if writes keep making progress. A heartbeat delayed
-by backpressure gets five seconds for a reply after the ping is sent.
-Clients can retry a `1013` close with the same `clientId`.
-
-Rust remembers SHA-256 digests of client IDs. A room can remember 8,192
-distinct slots and the server can remember 262,144 across all rooms. New
-identities get `Room slot limit reached` or `Server full` at these limits.
-Existing identities can still reconnect subject to room capacity. Closing a
-room releases its history. Kernel buffers and in-flight reads also use memory.
-
-Outgoing messages wake the writer immediately. Frames already queued for a
-socket can share a network write. The relay has no configurable waiting period.
+The container runs as UID 1001.
 
 ## Configuration
 
@@ -304,62 +273,38 @@ Starter Grafana dashboard at [`ops/grafana-dashboard.json`](ops/grafana-dashboar
 ## Test
 
 ```sh
-# In-process tests and fast compatibility tests on local ports
-bun run test
-
-# Rust unit tests and the local DNS/IPv6 peer probe
+# Unit tests, including the local DNS/IPv6 peer probe
 cargo test --locked
 
+# Black-box tests against the debug binary, run with Bun
+cargo build --locked
+bun test ./tests
+
 # Live tests against a deployed instance
-LIVE_URL=https://your-relay.example.com bun run test:live
+LIVE_URL=https://your-relay.example.com bun test ./tests/live.test.ts
 ```
 
-### Verify another server implementation
+[The black-box suite](tests/contract.test.ts) talks to the relay only through HTTP, WebSockets and process signals. It starts a fresh process for each test with `PORT`, `INSTANCE_ID` and `REGION` set. Set `RELAY_BIN` to test another executable, and `CONTRACT_SLOW=1` to include the real two-minute host disconnect timeout.
 
-[The compatibility suite](tests/contract.test.ts) uses Bun as the test runner and
-interacts with the server through HTTP, WebSockets and process signals. These
-commands run the same checks against the reference server and a compiled candidate.
-
-```sh
-bun run test:contract
-cargo build --locked --release
-RELAY_BIN=./target/release/party-sockets bun run test:contract
-
-# Include the real two-minute host disconnect timeout
-CONTRACT_SLOW=1 RELAY_BIN=./target/release/party-sockets bun run test:contract
-```
-
-Set `RELAY_BIN` to an executable path. The runner starts a fresh process without
-arguments for each test, supplies `PORT`, `INSTANCE_ID` and `REGION`, waits for
-`/health`, and stops the process afterward. The Fly routing test also sets
-`FLY_APP_NAME` and `DASHBOARD_URL`. The shutdown test sends `SIGTERM` directly
-to the executable.
-
-CI runs the fast cases against both servers. They check the wire protocol, room
-lifecycle, concurrent joins, retained state, controller URLs, HTTP responses,
-metrics, Fly replay headers and graceful shutdown. Use the live tests separately
-to verify routing between deployed machines.
+Use the [live tests](tests/live.test.ts) to verify routing between deployed machines. For load testing, see [`bench/`](bench/README.md).
 
 ## Kubernetes preview
 
-After both test jobs pass on `main`, CI publishes `Dockerfile.rust` as
-`ghcr.io/tim4724/party-sockets:rust-sha-<short SHA>` for Linux amd64 and arm64.
+After tests pass on `main`, CI publishes
+`ghcr.io/tim4724/party-sockets:sha-<short SHA>` for Linux amd64.
 The self-hosted runner rolls out `party-sockets-dev` at
 `wss://ws-dev.paperballoon.games`. Check the deployed image and
 [`/health`](https://ws-dev.paperballoon.games/health) after rollout.
 
-Preview images have separate SHA tags so releasing the same commit leaves
-the preview image intact.
-
 ## Fly deployment
 
-Starting with `2.4.0`, numeric release tags build `Dockerfile.rust` and deploy
-the versioned GHCR image to Fly one Machine at a time. Keep `Cargo.toml`,
-`Cargo.lock` and `package.json` in sync with the tag for metrics. The
-`latest` image also switches to Rust. Check the [Rust message limits](#rust-resource-limits)
-before upgrading.
-The last Bun release is `ghcr.io/tim4724/party-sockets:2.3.3`. To roll back
-the runtime, deploy that exact image with `flyctl deploy --image`.
+Numeric release tags deploy the versioned GHCR image to Fly one Machine at a
+time. Keep the version in `Cargo.toml` and `Cargo.lock` in sync with the tag,
+since `/metrics` reports it.
+
+Releases up to `2.3.3` ran on Bun. To roll back to that runtime, deploy
+`ghcr.io/tim4724/party-sockets:2.3.3` with `flyctl deploy --image`. Its
+source is at the `2.3.3` tag.
 
 On [Fly.io](https://fly.io) the platform-injected env vars unlock cross-instance and cross-region routing. None are required outside Fly.
 
@@ -386,18 +331,18 @@ new WebSocket("wss://your-relay.fly.dev/Mu5h6Z");
 
 Each peer probe includes the target's `?instance=` pin so a miss returns a local 404 without further probes. Without `FLY_APP_NAME`, the server ignores routing hints and handles all requests locally, even when `INSTANCE_ID` and `REGION` are set.
 
-Rust gives DNS and sibling probes a single three-second deadline and looks
-up only private IPv6 addresses. Known owner pins bypass discovery. A Rust
-replay destination must contain only ASCII letters, digits and hyphens.
+DNS and sibling probes share a single three-second deadline and look up
+only private IPv6 addresses. Known owner pins bypass discovery. A replay
+destination must contain only ASCII letters, digits and hyphens.
 
 When a pin points to a retired machine and Fly falls back to the relay, HTTP requests receive a 302 redirect with `instance` removed. WebSocket upgrades proceed locally, so a client can receive "Room not found" on join. Fly can reject malformed machine IDs before fallback.
 
 ### Room code region encoding
 
-When `FLY_APP_NAME` is set and the region appears in `regions.ts`, the top 5 bits of the room code encode the region index so any peer can route a `/<code>` or `/room/<code>` request directly to the home region. Otherwise the full 35-bit space is random and region routing is skipped.
+When `FLY_APP_NAME` is set and the region appears in [`src/protocol.rs`](src/protocol.rs), the top 5 bits of the room code encode the region index so any peer can route a `/<code>` or `/room/<code>` request directly to the home region. Otherwise the full 35-bit space is random and region routing is skipped.
 
-Keep retired entries in both `regions.ts` and `src/protocol.rs`. Their
-positions are part of the room-code format across rolling deployments.
+Keep retired entries in the region table. Their positions are part of the
+room-code format across rolling deployments.
 
 ### Dashboard default
 
@@ -405,6 +350,6 @@ When `FLY_APP_NAME` is set, `DASHBOARD_URL` defaults to Fly's hosted Grafana for
 
 ### Live tests
 
-`bun run test:live` pulls machine IDs from `flyctl` automatically (requires `fly` CLI and auth). Pass `LIVE_INSTANCES=id1,id2` to override. Multi-machine tests self-skip on single-machine deployments.
+The live tests pull machines from `flyctl` automatically (requires `fly` CLI and auth). Pass `LIVE_MACHINES=id1:region1,id2:region2` to override. Multi-machine tests skip on single-machine deployments.
 
 The stale-instance test uses a retired machine ID for the default Fly app, `party-sockets`. Set `LIVE_STALE_INSTANCE` to override it. For another app, set `FLY_APP_NAME` and supply a retired ID from that app or the stale-instance test will skip.

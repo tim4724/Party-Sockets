@@ -1,10 +1,10 @@
-// Run through compare.sh. Each player sends one small JSON control per tick.
+// Run through run.sh. Each player sends one small JSON control per tick.
 // Stagger rooms across ticks and include scheduling delays in achieved rate.
 import { readFileSync } from "node:fs";
 const seconds = Number(process.env.SECONDS_PER_CASE);
 if (!Number.isSafeInteger(seconds) || seconds < 1) throw new Error("SECONDS_PER_CASE must be a positive integer");
 const rooms = [];
-const log = record => console.log(JSON.stringify({ quota: process.env.MODE, server: process.env.IMPL, ...record }));
+const log = record => console.log(JSON.stringify({ quota: process.env.MODE, ...record }));
 const now = () => performance.now();
 const round = n => Number(n.toFixed(2));
 const fail = msg => { console.error(msg); process.exit(1); };

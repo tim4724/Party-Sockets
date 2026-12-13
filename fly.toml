@@ -6,12 +6,6 @@ primary_region = "fra"
 # as rooms.size = 0.
 kill_timeout = 300
 
-[build]
-  dockerfile = "Dockerfile.rust"
-
-[env]
-  PORT = "3000"
-
 [http_service]
   internal_port = 3000
   force_https = true

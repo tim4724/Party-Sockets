@@ -1,6 +1,9 @@
-import { expect, test } from "bun:test";
-import { version } from "../package.json";
-import { start } from "./relay";
+import { afterEach, expect, test } from "bun:test";
+import { cleanup, start } from "./relay";
+
+afterEach(cleanup);
+
+const version = (await Bun.file(`${import.meta.dir}/../Cargo.toml`).text()).match(/^version = "(.+)"$/m)![1];
 
 type Relay = Awaited<ReturnType<typeof start>>;
 
@@ -201,7 +204,7 @@ test("in-room envelope errors, ordered bursts and long text frames", async () =>
   await guest.receive({ type: "message", from: 0 });
 });
 
-test("escaped keys, duplicate fields and WebRTC signaling survive relay parsing", async () => {
+test("escaped keys, duplicate fields and large signaling payloads survive relay parsing", async () => {
   const relay = await start();
   const { host, join } = await create(relay);
   const guest = await join("guest", 1, [0]);
@@ -220,7 +223,7 @@ test("escaped keys, duplicate fields and WebRTC signaling survive relay parsing"
   await guest.error("Invalid JSON");
 });
 
-test.skipIf(!process.env.RELAY_BIN)("Rust limits incoming messages including the envelope", async () => {
+test("incoming messages are limited to 256 KiB including the envelope", async () => {
   const relay = await start();
   const { host, join } = await create(relay);
   const guest = await join("guest", 1, [0]);
@@ -384,7 +387,7 @@ test("Prometheus live gauges fall on close while per-origin counters persist", a
   await checkMetrics(false);
 });
 
-test("Fly keeps every historical region index stable across runtimes", async () => {
+test("Fly keeps every historical region index stable", async () => {
   // Fixed room codes with the low 30 bits zero. Check all entries remotely
   // to avoid triggering real DNS resolution for a missing local room.
   const relay = await start({ FLY_APP_NAME: "contract-test" });
@@ -404,7 +407,7 @@ test("Fly keeps every historical region index stable across runtimes", async () 
 test("Fly routes room codes and pins without replay loops", async () => {
   const relay = await start({ FLY_APP_NAME: "contract-test", DASHBOARD_URL: "https://dashboard.example/" });
   const { room } = await create(relay);
-  // Fixed protocol vectors independent of either implementation's region table.
+  // Fixed protocol vectors independent of the relay's region table.
   const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
   const packed = [...room].reduce((n, c) => n * 58 + alphabet.indexOf(c), 0);
   expect(Math.floor(packed / 2 ** 30)).toBe(6); // fra

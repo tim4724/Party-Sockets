@@ -1,14 +1,14 @@
-FROM oven/bun:1-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b AS build
+FROM rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS build
 WORKDIR /app
-COPY package.json *.ts ./
-RUN bun build server.ts --target=bun --outfile=server.js
+ARG TARGETARCH
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN --mount=type=cache,id=party-sockets-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=party-sockets-${TARGETARCH},target=/app/target,sharing=locked \
+    cargo build --locked --release && cp target/release/party-sockets /relay
 
-FROM oven/bun:1-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b
-RUN addgroup -g 1001 app && adduser -u 1001 -G app -s /bin/sh -D app
-WORKDIR /app
-COPY --from=build /app/server.js .
-USER app
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+COPY --from=build /relay /usr/local/bin/party-sockets
+USER 1001:1001
 EXPOSE 3000
-ENV PORT=3000
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s CMD wget --no-verbose --tries=1 --spider http://localhost:3000/health || exit 1
-CMD ["bun", "run", "server.js"]
+ENTRYPOINT ["/usr/local/bin/party-sockets"]

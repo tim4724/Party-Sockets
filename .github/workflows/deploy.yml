@@ -33,9 +33,7 @@ jobs:
       - name: Deploy ghcr image to Fly
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
-        run: |
-          REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-          flyctl deploy --image "ghcr.io/${REPO_LOWER}:${{ needs.build.outputs.image_tag }}"
+        run: flyctl deploy --image "${{ needs.build.outputs.image }}"
 
   deploy-ws-dev:
     needs: build
@@ -56,9 +54,8 @@ jobs:
           trap 'rm -f kubeconfig' EXIT
           echo "${KUBECONFIG_B64}" | base64 -d > kubeconfig
           export KUBECONFIG=$PWD/kubeconfig
-          REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-          IMAGE="ghcr.io/${REPO_LOWER}:${{ needs.build.outputs.image_tag }}"
+          IMAGE="${{ needs.build.outputs.image }}"
           echo "Deploying ${IMAGE}"
           kubectl apply -f k8s/ws-dev.yaml
           kubectl set image deployment/party-sockets-dev party-sockets-dev="${IMAGE}" -n party-sockets-dev
-          kubectl rollout status deployment/party-sockets-dev -n party-sockets-dev --timeout=5400s
+          kubectl rollout status deployment/party-sockets-dev -n party-sockets-dev --timeout=600s
