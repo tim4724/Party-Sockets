@@ -26,7 +26,7 @@
       "id": 1,
       "type": "geomap",
       "title": "Peak clients by region",
-      "description": "Largest simultaneous client count each region reached during the dashboard's time range. Marker size and color scale with peak load. Hover for the friendly name.",
+      "description": "Largest simultaneous client count each region reached during the dashboard's time range. Color shows the peak; size is relative to the busiest region. Grey means the recorded peak was zero. Hover for the friendly name.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -46,24 +46,28 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "super-light-blue",
+                "color": "#9aa0a8",
                 "value": null
               },
               {
+                "color": "super-light-blue",
+                "value": 1
+              },
+              {
                 "color": "light-blue",
-                "value": 50
+                "value": 5
               },
               {
                 "color": "blue",
-                "value": 250
+                "value": 25
               },
               {
                 "color": "semi-dark-blue",
-                "value": 1000
+                "value": 100
               },
               {
                 "color": "dark-blue",
-                "value": 3000
+                "value": 500
               }
             ]
           },
@@ -124,7 +128,7 @@
                   "index": 12
                 },
                 "ORD": {
-                  "text": "US East · Chicago",
+                  "text": "US Central · Chicago",
                   "index": 13
                 },
                 "SIN": {
@@ -147,8 +151,6 @@
             }
           ],
           "unit": "short",
-          "min": 0,
-          "max": 3000,
           "links": [
             {
               "title": "Filter dashboard to ${__data.fields.region}",
@@ -160,10 +162,10 @@
       },
       "options": {
         "view": {
-          "id": "zero",
-          "lat": 25,
+          "id": "coords",
+          "lat": 28,
           "lon": 10,
-          "zoom": 1.7
+          "zoom": 2.8
         },
         "controls": {
           "showZoom": true,
@@ -194,8 +196,8 @@
                 "size": {
                   "field": "Value",
                   "fixed": 6,
-                  "min": 28,
-                  "max": 70
+                  "min": 16,
+                  "max": 40
                 },
                 "opacity": 0.75,
                 "rotation": {
@@ -204,6 +206,32 @@
                   "min": -360,
                   "mode": "mod"
                 },
+                "symbol": {
+                  "fixed": "img/icons/marker/circle.svg",
+                  "mode": "fixed"
+                }
+              }
+            },
+            "location": {
+              "mode": "lookup",
+              "lookup": "region",
+              "gazetteer": "public/gazetteer/airports.geojson"
+            }
+          },
+          {
+            "type": "markers",
+            "name": "Labels",
+            "tooltip": false,
+            "config": {
+              "showLegend": false,
+              "style": {
+                "color": {
+                  "fixed": "#111217"
+                },
+                "size": {
+                  "fixed": 0
+                },
+                "opacity": 0,
                 "symbol": {
                   "fixed": "img/icons/marker/circle.svg",
                   "mode": "fixed"
@@ -342,7 +370,7 @@
       "id": 12,
       "type": "stat",
       "title": "Active machines",
-      "description": "Count of machines currently reporting metrics. Drops indicate a machine crashed, was scaled down, or scrape failed — cross-check the Activity panel below to see which region went dark.",
+      "description": "Count of machines currently reporting metrics. Drops indicate a machine crashed, was scaled down, or scrape failed. Cross-check the Activity panel below to see which region went dark.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -492,12 +520,12 @@
       },
       "targets": [
         {
-          "expr": "label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace((sum by (region) (party_sockets_rooms{region=~\"(?i)$region\"})) and on() (vector(${region_count}) > 1), \"region_name\", \"Europe · Amsterdam\", \"region\", \"ams\"), \"region_name\", \"Europe · Stockholm\", \"region\", \"arn\"), \"region_name\", \"Asia · Mumbai\", \"region\", \"bom\"), \"region_name\", \"Europe · Paris\", \"region\", \"cdg\"), \"region_name\", \"US Central · Dallas\", \"region\", \"dfw\"), \"region_name\", \"US East · Newark\", \"region\", \"ewr\"), \"region_name\", \"Europe · Frankfurt\", \"region\", \"fra\"), \"region_name\", \"South America · São Paulo\", \"region\", \"gru\"), \"region_name\", \"US East · Washington\", \"region\", \"iad\"), \"region_name\", \"Africa · Johannesburg\", \"region\", \"jnb\"), \"region_name\", \"US West · Los Angeles\", \"region\", \"lax\"), \"region_name\", \"Europe · London\", \"region\", \"lhr\"), \"region_name\", \"Asia · Tokyo\", \"region\", \"nrt\"), \"region_name\", \"US East · Chicago\", \"region\", \"ord\"), \"region_name\", \"Asia · Singapore\", \"region\", \"sin\"), \"region_name\", \"US West · San Jose\", \"region\", \"sjc\"), \"region_name\", \"Oceania · Sydney\", \"region\", \"syd\"), \"region_name\", \"Canada · Toronto\", \"region\", \"yyz\")",
+          "expr": "label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace((sum by (region) (party_sockets_rooms{region=~\"(?i)$region\"})) and on() (vector(${region_count}) > 1), \"region_name\", \"Europe · Amsterdam\", \"region\", \"ams\"), \"region_name\", \"Europe · Stockholm\", \"region\", \"arn\"), \"region_name\", \"Asia · Mumbai\", \"region\", \"bom\"), \"region_name\", \"Europe · Paris\", \"region\", \"cdg\"), \"region_name\", \"US Central · Dallas\", \"region\", \"dfw\"), \"region_name\", \"US East · Newark\", \"region\", \"ewr\"), \"region_name\", \"Europe · Frankfurt\", \"region\", \"fra\"), \"region_name\", \"South America · São Paulo\", \"region\", \"gru\"), \"region_name\", \"US East · Washington\", \"region\", \"iad\"), \"region_name\", \"Africa · Johannesburg\", \"region\", \"jnb\"), \"region_name\", \"US West · Los Angeles\", \"region\", \"lax\"), \"region_name\", \"Europe · London\", \"region\", \"lhr\"), \"region_name\", \"Asia · Tokyo\", \"region\", \"nrt\"), \"region_name\", \"US Central · Chicago\", \"region\", \"ord\"), \"region_name\", \"Asia · Singapore\", \"region\", \"sin\"), \"region_name\", \"US West · San Jose\", \"region\", \"sjc\"), \"region_name\", \"Oceania · Sydney\", \"region\", \"syd\"), \"region_name\", \"Canada · Toronto\", \"region\", \"yyz\")",
           "legendFormat": "{{region_name}}",
           "refId": "A"
         },
         {
-          "expr": "label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace((party_sockets_rooms{region=~\"(?i)$region\"}) and on() (vector(${region_count}) == 1), \"region_name\", \"Europe · Amsterdam\", \"region\", \"ams\"), \"region_name\", \"Europe · Stockholm\", \"region\", \"arn\"), \"region_name\", \"Asia · Mumbai\", \"region\", \"bom\"), \"region_name\", \"Europe · Paris\", \"region\", \"cdg\"), \"region_name\", \"US Central · Dallas\", \"region\", \"dfw\"), \"region_name\", \"US East · Newark\", \"region\", \"ewr\"), \"region_name\", \"Europe · Frankfurt\", \"region\", \"fra\"), \"region_name\", \"South America · São Paulo\", \"region\", \"gru\"), \"region_name\", \"US East · Washington\", \"region\", \"iad\"), \"region_name\", \"Africa · Johannesburg\", \"region\", \"jnb\"), \"region_name\", \"US West · Los Angeles\", \"region\", \"lax\"), \"region_name\", \"Europe · London\", \"region\", \"lhr\"), \"region_name\", \"Asia · Tokyo\", \"region\", \"nrt\"), \"region_name\", \"US East · Chicago\", \"region\", \"ord\"), \"region_name\", \"Asia · Singapore\", \"region\", \"sin\"), \"region_name\", \"US West · San Jose\", \"region\", \"sjc\"), \"region_name\", \"Oceania · Sydney\", \"region\", \"syd\"), \"region_name\", \"Canada · Toronto\", \"region\", \"yyz\")",
+          "expr": "label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace((party_sockets_rooms{region=~\"(?i)$region\"}) and on() (vector(${region_count}) == 1), \"region_name\", \"Europe · Amsterdam\", \"region\", \"ams\"), \"region_name\", \"Europe · Stockholm\", \"region\", \"arn\"), \"region_name\", \"Asia · Mumbai\", \"region\", \"bom\"), \"region_name\", \"Europe · Paris\", \"region\", \"cdg\"), \"region_name\", \"US Central · Dallas\", \"region\", \"dfw\"), \"region_name\", \"US East · Newark\", \"region\", \"ewr\"), \"region_name\", \"Europe · Frankfurt\", \"region\", \"fra\"), \"region_name\", \"South America · São Paulo\", \"region\", \"gru\"), \"region_name\", \"US East · Washington\", \"region\", \"iad\"), \"region_name\", \"Africa · Johannesburg\", \"region\", \"jnb\"), \"region_name\", \"US West · Los Angeles\", \"region\", \"lax\"), \"region_name\", \"Europe · London\", \"region\", \"lhr\"), \"region_name\", \"Asia · Tokyo\", \"region\", \"nrt\"), \"region_name\", \"US Central · Chicago\", \"region\", \"ord\"), \"region_name\", \"Asia · Singapore\", \"region\", \"sin\"), \"region_name\", \"US West · San Jose\", \"region\", \"sjc\"), \"region_name\", \"Oceania · Sydney\", \"region\", \"syd\"), \"region_name\", \"Canada · Toronto\", \"region\", \"yyz\")",
           "legendFormat": "{{region_name}} · {{instance}}",
           "refId": "B"
         }
@@ -555,12 +583,12 @@
       },
       "targets": [
         {
-          "expr": "label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace((sum by (region) (party_sockets_rooms{region=~\"(?i)$region\"})) and on() (vector(${region_count}) > 1), \"region_name\", \"Europe · Amsterdam\", \"region\", \"ams\"), \"region_name\", \"Europe · Stockholm\", \"region\", \"arn\"), \"region_name\", \"Asia · Mumbai\", \"region\", \"bom\"), \"region_name\", \"Europe · Paris\", \"region\", \"cdg\"), \"region_name\", \"US Central · Dallas\", \"region\", \"dfw\"), \"region_name\", \"US East · Newark\", \"region\", \"ewr\"), \"region_name\", \"Europe · Frankfurt\", \"region\", \"fra\"), \"region_name\", \"South America · São Paulo\", \"region\", \"gru\"), \"region_name\", \"US East · Washington\", \"region\", \"iad\"), \"region_name\", \"Africa · Johannesburg\", \"region\", \"jnb\"), \"region_name\", \"US West · Los Angeles\", \"region\", \"lax\"), \"region_name\", \"Europe · London\", \"region\", \"lhr\"), \"region_name\", \"Asia · Tokyo\", \"region\", \"nrt\"), \"region_name\", \"US East · Chicago\", \"region\", \"ord\"), \"region_name\", \"Asia · Singapore\", \"region\", \"sin\"), \"region_name\", \"US West · San Jose\", \"region\", \"sjc\"), \"region_name\", \"Oceania · Sydney\", \"region\", \"syd\"), \"region_name\", \"Canada · Toronto\", \"region\", \"yyz\")",
+          "expr": "label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace((sum by (region) (party_sockets_rooms{region=~\"(?i)$region\"})) and on() (vector(${region_count}) > 1), \"region_name\", \"Europe · Amsterdam\", \"region\", \"ams\"), \"region_name\", \"Europe · Stockholm\", \"region\", \"arn\"), \"region_name\", \"Asia · Mumbai\", \"region\", \"bom\"), \"region_name\", \"Europe · Paris\", \"region\", \"cdg\"), \"region_name\", \"US Central · Dallas\", \"region\", \"dfw\"), \"region_name\", \"US East · Newark\", \"region\", \"ewr\"), \"region_name\", \"Europe · Frankfurt\", \"region\", \"fra\"), \"region_name\", \"South America · São Paulo\", \"region\", \"gru\"), \"region_name\", \"US East · Washington\", \"region\", \"iad\"), \"region_name\", \"Africa · Johannesburg\", \"region\", \"jnb\"), \"region_name\", \"US West · Los Angeles\", \"region\", \"lax\"), \"region_name\", \"Europe · London\", \"region\", \"lhr\"), \"region_name\", \"Asia · Tokyo\", \"region\", \"nrt\"), \"region_name\", \"US Central · Chicago\", \"region\", \"ord\"), \"region_name\", \"Asia · Singapore\", \"region\", \"sin\"), \"region_name\", \"US West · San Jose\", \"region\", \"sjc\"), \"region_name\", \"Oceania · Sydney\", \"region\", \"syd\"), \"region_name\", \"Canada · Toronto\", \"region\", \"yyz\")",
           "legendFormat": "{{region_name}}",
           "refId": "A"
         },
         {
-          "expr": "label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace((party_sockets_rooms{region=~\"(?i)$region\"}) and on() (vector(${region_count}) == 1), \"region_name\", \"Europe · Amsterdam\", \"region\", \"ams\"), \"region_name\", \"Europe · Stockholm\", \"region\", \"arn\"), \"region_name\", \"Asia · Mumbai\", \"region\", \"bom\"), \"region_name\", \"Europe · Paris\", \"region\", \"cdg\"), \"region_name\", \"US Central · Dallas\", \"region\", \"dfw\"), \"region_name\", \"US East · Newark\", \"region\", \"ewr\"), \"region_name\", \"Europe · Frankfurt\", \"region\", \"fra\"), \"region_name\", \"South America · São Paulo\", \"region\", \"gru\"), \"region_name\", \"US East · Washington\", \"region\", \"iad\"), \"region_name\", \"Africa · Johannesburg\", \"region\", \"jnb\"), \"region_name\", \"US West · Los Angeles\", \"region\", \"lax\"), \"region_name\", \"Europe · London\", \"region\", \"lhr\"), \"region_name\", \"Asia · Tokyo\", \"region\", \"nrt\"), \"region_name\", \"US East · Chicago\", \"region\", \"ord\"), \"region_name\", \"Asia · Singapore\", \"region\", \"sin\"), \"region_name\", \"US West · San Jose\", \"region\", \"sjc\"), \"region_name\", \"Oceania · Sydney\", \"region\", \"syd\"), \"region_name\", \"Canada · Toronto\", \"region\", \"yyz\")",
+          "expr": "label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace((party_sockets_rooms{region=~\"(?i)$region\"}) and on() (vector(${region_count}) == 1), \"region_name\", \"Europe · Amsterdam\", \"region\", \"ams\"), \"region_name\", \"Europe · Stockholm\", \"region\", \"arn\"), \"region_name\", \"Asia · Mumbai\", \"region\", \"bom\"), \"region_name\", \"Europe · Paris\", \"region\", \"cdg\"), \"region_name\", \"US Central · Dallas\", \"region\", \"dfw\"), \"region_name\", \"US East · Newark\", \"region\", \"ewr\"), \"region_name\", \"Europe · Frankfurt\", \"region\", \"fra\"), \"region_name\", \"South America · São Paulo\", \"region\", \"gru\"), \"region_name\", \"US East · Washington\", \"region\", \"iad\"), \"region_name\", \"Africa · Johannesburg\", \"region\", \"jnb\"), \"region_name\", \"US West · Los Angeles\", \"region\", \"lax\"), \"region_name\", \"Europe · London\", \"region\", \"lhr\"), \"region_name\", \"Asia · Tokyo\", \"region\", \"nrt\"), \"region_name\", \"US Central · Chicago\", \"region\", \"ord\"), \"region_name\", \"Asia · Singapore\", \"region\", \"sin\"), \"region_name\", \"US West · San Jose\", \"region\", \"sjc\"), \"region_name\", \"Oceania · Sydney\", \"region\", \"syd\"), \"region_name\", \"Canada · Toronto\", \"region\", \"yyz\")",
           "legendFormat": "{{region_name}} · {{instance}}",
           "refId": "B"
         }
@@ -647,7 +675,7 @@
           "type": "prometheus",
           "uid": "${DS_PROMETHEUS}"
         },
-        "query": "query_result(group by (region, region_name) (label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(party_sockets_clients, \"region_name\", \"Europe · Amsterdam\", \"region\", \"ams\"), \"region_name\", \"Europe · Stockholm\", \"region\", \"arn\"), \"region_name\", \"Asia · Mumbai\", \"region\", \"bom\"), \"region_name\", \"Europe · Paris\", \"region\", \"cdg\"), \"region_name\", \"US Central · Dallas\", \"region\", \"dfw\"), \"region_name\", \"US East · Newark\", \"region\", \"ewr\"), \"region_name\", \"Europe · Frankfurt\", \"region\", \"fra\"), \"region_name\", \"South America · São Paulo\", \"region\", \"gru\"), \"region_name\", \"US East · Washington\", \"region\", \"iad\"), \"region_name\", \"Africa · Johannesburg\", \"region\", \"jnb\"), \"region_name\", \"US West · Los Angeles\", \"region\", \"lax\"), \"region_name\", \"Europe · London\", \"region\", \"lhr\"), \"region_name\", \"Asia · Tokyo\", \"region\", \"nrt\"), \"region_name\", \"US East · Chicago\", \"region\", \"ord\"), \"region_name\", \"Asia · Singapore\", \"region\", \"sin\"), \"region_name\", \"US West · San Jose\", \"region\", \"sjc\"), \"region_name\", \"Oceania · Sydney\", \"region\", \"syd\"), \"region_name\", \"Canada · Toronto\", \"region\", \"yyz\")))",
+        "query": "query_result(group by (region, region_name) (label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace(party_sockets_clients, \"region_name\", \"Europe · Amsterdam\", \"region\", \"ams\"), \"region_name\", \"Europe · Stockholm\", \"region\", \"arn\"), \"region_name\", \"Asia · Mumbai\", \"region\", \"bom\"), \"region_name\", \"Europe · Paris\", \"region\", \"cdg\"), \"region_name\", \"US Central · Dallas\", \"region\", \"dfw\"), \"region_name\", \"US East · Newark\", \"region\", \"ewr\"), \"region_name\", \"Europe · Frankfurt\", \"region\", \"fra\"), \"region_name\", \"South America · São Paulo\", \"region\", \"gru\"), \"region_name\", \"US East · Washington\", \"region\", \"iad\"), \"region_name\", \"Africa · Johannesburg\", \"region\", \"jnb\"), \"region_name\", \"US West · Los Angeles\", \"region\", \"lax\"), \"region_name\", \"Europe · London\", \"region\", \"lhr\"), \"region_name\", \"Asia · Tokyo\", \"region\", \"nrt\"), \"region_name\", \"US Central · Chicago\", \"region\", \"ord\"), \"region_name\", \"Asia · Singapore\", \"region\", \"sin\"), \"region_name\", \"US West · San Jose\", \"region\", \"sjc\"), \"region_name\", \"Oceania · Sydney\", \"region\", \"syd\"), \"region_name\", \"Canada · Toronto\", \"region\", \"yyz\")))",
         "regex": "/region=\"(?<value>[^\"]+)\",\\s*region_name=\"(?<text>[^\"]+)\"/",
         "refresh": 2,
         "includeAll": true,
