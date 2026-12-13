@@ -97,26 +97,77 @@ type ClientKey = [u8; 32];
 const MAX_ROOM_SLOTS: usize = 8192;
 const MAX_SLOTS: usize = 262_144; // 32 MiB at 128 bytes per map entry
 
-fn integer(v: &Value) -> Option<u64> {
-    safe_number(v.as_f64()?)
-}
-fn safe_number(n: f64) -> Option<u64> {
-    (n.fract() == 0. && (0.0..=9_007_199_254_740_991.).contains(&n)).then_some(n as u64)
+fn integer(raw: &RawValue) -> Option<u64> {
+    // Decimal slot IDs dominate. Also accept integral JSON floats and exponents.
+    raw.get()
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n <= 9_007_199_254_740_991)
+        .or_else(|| {
+            let n = serde_json::from_str::<f64>(raw.get()).ok()?;
+            (n.fract() == 0. && (0.0..=9_007_199_254_740_991.).contains(&n)).then_some(n as u64)
+        })
 }
 
-// On the hot path validate and borrow the JSON payload without building a
-// tree. Missing "to" means broadcast, explicit null is an invalid target.
 #[derive(Deserialize)]
-struct Envelope<'a> {
-    #[serde(rename = "type", borrow)]
-    kind: Cow<'a, str>,
-    #[serde(borrow, default, deserialize_with = "present")]
-    to: Option<&'a RawValue>,
-    #[serde(borrow, default, deserialize_with = "present")]
-    data: Option<&'a RawValue>,
+struct JsonString<'a>(#[serde(borrow)] Cow<'a, str>);
+
+fn string(raw: &RawValue) -> Option<Cow<'_, str>> {
+    serde_json::from_str::<JsonString>(raw.get())
+        .ok()
+        .map(|s| s.0)
 }
-fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
-    <&RawValue>::deserialize(d).map(Some)
+
+// Keep all values borrowed, including explicit null. Only decode fields used
+// by this operation. As in JSON.parse, the last occurrence of a key wins.
+#[derive(Default)]
+struct Envelope<'a> {
+    kind: Option<&'a RawValue>,
+    to: Option<&'a RawValue>,
+    data: Option<&'a RawValue>,
+    client_id: Option<&'a RawValue>,
+    room: Option<&'a RawValue>,
+    max_clients: Option<&'a RawValue>,
+    url: Option<&'a RawValue>,
+}
+
+struct Fields;
+impl<'de> serde::de::Visitor<'de> for Fields {
+    type Value = Envelope<'de>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a message object")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut msg = Envelope::default();
+        while let Some(JsonString(key)) = map.next_key()? {
+            let value = Some(map.next_value::<&RawValue>()?);
+            match key.as_ref() {
+                "type" => msg.kind = value,
+                "to" => msg.to = value,
+                "data" => msg.data = value,
+                "clientId" => msg.client_id = value,
+                "room" => msg.room = value,
+                "maxClients" => msg.max_clients = value,
+                "url" => msg.url = value,
+                _ => (),
+            }
+        }
+        Ok(msg)
+    }
+}
+
+fn envelope(input: &str) -> Result<Envelope<'_>, &'static str> {
+    use serde::Deserializer;
+    let mut de = serde_json::Deserializer::from_str(input);
+    match de.deserialize_map(Fields) {
+        Ok(msg) if de.end().is_ok() => Ok(msg),
+        Err(e) if e.is_data() && serde_json::from_str::<&RawValue>(input).is_ok() => {
+            Err("Expected an object with a string type")
+        }
+        _ => Err("Invalid JSON"),
+    }
 }
 
 // The limit applies to JSON.stringify(data), not whitespace or the
@@ -163,44 +214,14 @@ impl Relay {
         if peer.is_closing() {
             return;
         }
-        let envelope = if slot.is_some() && input.trim_start().starts_with('{') {
-            serde_json::from_str::<Envelope>(input).ok()
-        } else {
-            None
+        let msg = match envelope(input) {
+            Ok(msg) => msg,
+            Err(error) => return peer.error(error),
         };
-        if let (Some(s), Some(Envelope { kind, data, to })) = (slot.as_ref(), envelope.as_ref())
-            && kind == "send"
-        {
-            let target = to.map(|v| {
-                // Ordinary peer indices are short unsigned decimal integers.
-                // Keep integral JSON floats and exponents compatible with Bun.
-                v.get()
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|n| *n <= 9_007_199_254_740_991)
-                    .or_else(|| {
-                        serde_json::from_str::<f64>(v.get())
-                            .ok()
-                            .and_then(safe_number)
-                    })
-            });
-            return self.send(peer, s, target, data.map(RawValue::get));
-        }
-        let Ok(msg) = serde_json::from_str::<Value>(input) else {
-            // RawValue validates JSON without building a recursive tree.
-            // Retain valid deeply nested data and escaped lone surrogates
-            // that cannot be represented by serde_json::Value.
-            if let (Some(s), Some(Envelope { kind, data, .. })) = (slot.as_ref(), envelope)
-                && kind == "set_state"
-            {
-                return self.set_state(peer, s, data.map(RawValue::get));
-            }
-            return peer.error("Invalid JSON");
-        };
-        let Some(kind) = msg["type"].as_str() else {
+        let Some(kind) = msg.kind.and_then(string) else {
             return peer.error("Expected an object with a string type");
         };
-        match kind {
+        match kind.as_ref() {
             "create" | "join" => {
                 if kind == "create" && self.draining {
                     return peer.error("Server draining");
@@ -208,46 +229,44 @@ impl Relay {
                 if slot.is_some() {
                     return peer.error("Already in a room");
                 }
-                let Some(id) = msg["clientId"].as_str().filter(|s| !s.is_empty()) else {
+                let Some(id) = msg.client_id.and_then(string).filter(|s| !s.is_empty()) else {
                     return peer.error("clientId is required");
                 };
                 if kind == "create" {
-                    self.create(cfg, peer, slot, id, &msg);
+                    self.create(cfg, peer, slot, &id, &msg);
                 } else {
-                    self.join(peer, slot, id, &msg);
+                    self.join(peer, slot, &id, &msg);
                 }
             }
             "send" | "set_state" | "close_room" => {
                 let Some(s) = slot else {
                     return peer.error("Not in a room");
                 };
-                if kind == "send" {
-                    return self.send(
-                        peer,
-                        s,
-                        msg.get("to").map(integer),
-                        msg.get("data").map(Value::to_string).as_deref(),
-                    );
+                match kind.as_ref() {
+                    "send" => self.send(peer, s, msg.to.map(integer), msg.data.map(RawValue::get)),
+                    "set_state" => self.set_state(peer, s, msg.data),
+                    _ if s.index != 0 => peer.error("Only the host can close the room"),
+                    _ => self.close_room(&s.code),
                 }
-                if kind == "close_room" {
-                    if s.index != 0 {
-                        return peer.error("Only the host can close the room");
-                    }
-                    return self.close_room(&s.code);
-                }
-                self.set_state(peer, s, msg.get("data").map(snapshot_json).as_deref());
             }
             _ => peer.error("Unknown message type"),
         }
     }
 
-    fn set_state(&mut self, peer: &Peer, s: &Slot, data: Option<&str>) {
+    fn set_state(&mut self, peer: &Peer, s: &Slot, data: Option<&RawValue>) {
         if s.index != 0 {
             return peer.error("Only the host can set state");
         }
-        let Some(data) = data else {
+        let Some(raw) = data else {
             return peer.error("State data is required");
         };
+        // Only authorized snapshots need a tree for JS number formatting.
+        // RawValue already validated deeply nested JSON and lone surrogates
+        // which Value cannot represent. Preserve those as before.
+        let compact = serde_json::from_str::<Value>(raw.get())
+            .ok()
+            .map(|v| snapshot_json(&v));
+        let data = compact.as_deref().unwrap_or(raw.get());
         if data.len() > 16384 {
             return peer.error("State too large");
         }
@@ -268,9 +287,9 @@ impl Relay {
         peer: &Rc<Peer>,
         slot: &mut Option<Slot>,
         id: &str,
-        msg: &Value,
+        msg: &Envelope<'_>,
     ) {
-        let Some(limit) = integer(&msg["maxClients"]).filter(|n| *n > 0) else {
+        let Some(limit) = msg.max_clients.and_then(integer).filter(|n| *n > 0) else {
             return peer.error("maxClients must be a positive safe integer");
         };
         let code = loop {
@@ -279,9 +298,9 @@ impl Relay {
                 break code;
             }
         };
-        let url = match msg.get("url") {
+        let url = match msg.url.map(string) {
             None => None,
-            Some(Value::String(s)) => match controller(s, &code, &cfg.instance) {
+            Some(Some(s)) => match controller(&s, &code, &cfg.instance) {
                 Ok(url) => Some(url),
                 Err(e) => return peer.error(&e),
             },
@@ -312,10 +331,11 @@ impl Relay {
         peer.text(reply.to_string().into());
     }
 
-    fn join(&mut self, peer: &Rc<Peer>, slot: &mut Option<Slot>, id: &str, msg: &Value) {
-        let Some(code) = msg["room"].as_str().filter(|s| !s.is_empty()) else {
+    fn join(&mut self, peer: &Rc<Peer>, slot: &mut Option<Slot>, id: &str, msg: &Envelope<'_>) {
+        let Some(code) = msg.room.and_then(string).filter(|s| !s.is_empty()) else {
             return peer.error("room is required");
         };
+        let code = code.as_ref();
         let Some(room) = self.rooms.get_mut(code) else {
             return peer.error("Room not found");
         };
@@ -369,6 +389,7 @@ impl Relay {
         };
         let index = s.index;
         let recipient = match target {
+            None if room.active.len() == 1 => return,
             None => None,
             Some(to) => match to.and_then(|i| room.active.get(&(i as usize))) {
                 Some(recipient) => Some(recipient),

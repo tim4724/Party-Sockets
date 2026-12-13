@@ -201,6 +201,39 @@ test("in-room envelope errors, ordered bursts and long text frames", async () =>
   await guest.receive({ type: "message", from: 0 });
 });
 
+test("escaped keys, duplicate fields and WebRTC signaling survive relay parsing", async () => {
+  const relay = await start();
+  const { host, join } = await create(relay);
+  const guest = await join("guest", 1, [0]);
+  await host.receive({ type: "peer_joined", index: 1 });
+  guest.ws.send(String.raw`{"ty\u0070e":"s\u0065nd","to":1,"to":0,"data":null,"data":{"ice":"a\nb"}}`);
+  await host.receive({ type: "message", from: 1, data: { ice: "a\nb" } });
+  const data = { __rtc: "offer", sdp: { type: "offer", sdp: "a=example\r\n".repeat(8192) } };
+  guest.send({ type: "send", to: 0, data });
+  await host.receive({ type: "message", from: 1, data });
+  const dense = Array(40_000).fill(0);
+  guest.send({ type: "set_state", data: dense });
+  await guest.error("Only the host can set state");
+  host.send({ type: "set_state", data: dense });
+  await host.error("State too large");
+  guest.ws.send('{"type":"send","to":0} {}');
+  await guest.error("Invalid JSON");
+});
+
+test.skipIf(!process.env.RELAY_BIN)("Rust limits incoming messages including the envelope", async () => {
+  const relay = await start();
+  const { host, join } = await create(relay);
+  const guest = await join("guest", 1, [0]);
+  await host.receive({ type: "peer_joined", index: 1 });
+  const empty = { type: "send", to: 0, data: "" };
+  const data = "s".repeat(256 * 1024 - JSON.stringify(empty).length);
+  guest.send({ ...empty, data });
+  await host.receive({ type: "message", from: 1, data });
+  guest.send({ ...empty, data: data + "s" });
+  await guest.closed(1009, "message too large");
+  await host.receive({ type: "peer_left", index: 1 });
+});
+
 test("replacing a live connection at capacity keeps the slot and suppresses peer churn", async () => {
   const relay = await start();
   const { host, room, join } = await create(relay, 2, "https://example.org/{room}");
@@ -349,6 +382,23 @@ test("Prometheus live gauges fall on close while per-origin counters persist", a
   await host.closed(4001, "room closed");
   await guest.closed(4001, "room closed");
   await checkMetrics(false);
+});
+
+test("Fly keeps every historical region index stable across runtimes", async () => {
+  // Fixed room codes with the low 30 bits zero. Check all entries remotely
+  // to avoid triggering real DNS resolution for a missing local room.
+  const relay = await start({ FLY_APP_NAME: "contract-test" });
+  // The next test checks fra (index 6) on a locally created room.
+  for (const [code, region] of [
+    ["111111", "ams"], ["2dtD35", "arn"], ["4GmR59", "bom"], ["5ued7D", "cdg"],
+    ["7YXq9H", "dfw"], ["9BR3BM", "ewr"], ["CTBTFV", "gru"],
+    ["E64fHZ", "iad"], ["FiwsKd", "jnb"], ["HMq5Mh", "lax"], ["JziHPm", "lhr"],
+    ["LdbVRq", "nrt"], ["NGUhTu", "ord"], ["PuMuVy", "sin"], ["RYF7Y3", "sjc"],
+    ["TB8Ka7", "syd"], ["Up1XcB", "yyz"],
+  ]) {
+    const response = await relay.get("/room/" + code);
+    expect(response.headers.get("fly-replay")).toBe(`region=${region};timeout=5s;fallback=force_self`);
+  }
 });
 
 test("Fly routes room codes and pins without replay loops", async () => {

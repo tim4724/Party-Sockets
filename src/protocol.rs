@@ -1,7 +1,7 @@
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::Url;
 
-// On the wire during rolling deployments. Append new regions without reordering.
+// On the wire during rolling deployments. Never remove or reorder retired regions.
 const REGIONS: &[&str] = &[
     "ams", "arn", "bom", "cdg", "dfw", "ewr", "fra", "gru", "iad", "jnb", "lax", "lhr", "nrt",
     "ord", "sin", "sjc", "syd", "yyz",

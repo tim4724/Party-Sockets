@@ -1,4 +1,5 @@
 mod fly;
+mod inbound;
 mod metrics;
 mod protocol;
 mod relay;
@@ -232,7 +233,10 @@ async fn run() -> std::io::Result<()> {
     .await?;
     cfg.port = listener.local_addr()?.port();
     let dns = if cfg.region_idx.is_some() {
-        TokioResolver::builder_tokio().and_then(|b| b.build()).ok()
+        TokioResolver::builder_tokio()
+            .and_then(|b| b.build())
+            .inspect_err(|err| eprintln!("Fly peer discovery unavailable: {err}"))
+            .ok()
     } else {
         None
     };
@@ -245,6 +249,7 @@ async fn run() -> std::io::Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut tick = interval(Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = term.recv() => app.relay.borrow_mut().draining = true,

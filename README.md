@@ -218,8 +218,18 @@ docker run --rm --cpus=1 --memory=256m -p 3000:3000 party-sockets-rust
 ### Rust resource limits
 
 The relay runs one Tokio event loop and shares encoded WebSocket frames across
-recipients. Each socket starts with a 512-byte read buffer. Incoming frames
-and reassembled messages have a 16 MiB ceiling.
+recipients. Each socket starts with a 512-byte read buffer. Rust limits
+each incoming frame and reassembled message to **256 KiB**, including the
+JSON envelope. Oversized messages trigger close code `1009`. When migrating
+from Bun or earlier Rust builds with a 16 MiB limit, check the size of
+custom signaling messages. The snapshot limit is 16 KiB after serialization.
+
+Each connection has a 4 KiB allowance for unfinished input. Beyond that,
+a 16 MiB shared budget tracks incoming wire bytes until the message is
+complete. A message has ten seconds to finish once it starts using that
+budget. Pings and pongs do not extend the deadline. Exceeding the budget
+or the deadline triggers close code `1013` when a close frame can be sent. These
+budgets exclude allocator overhead, read-ahead and unused buffer capacity.
 
 The 32 MiB outbound budget counts a shared payload once and includes an
 allowance for each queued reference. The server reserves 1 MiB for control
@@ -227,7 +237,10 @@ messages. When a send or state update would exceed the remaining budget,
 the sender receives `Server busy`. Once a socket blocks, adding more than
 256 queued frames or 256 KiB can close it with code `1013`. Five seconds
 without write progress drops the connection, possibly without a close
-frame. Clients can retry with the same `clientId`.
+frame. Once a close is requested, the relay allows at most five seconds
+to finish writing, even if writes keep making progress. A heartbeat delayed
+by backpressure gets five seconds for a reply after the ping is sent.
+Clients can retry a `1013` close with the same `clientId`.
 
 Rust remembers SHA-256 digests of client IDs. A room can remember 8,192
 distinct slots and the server can remember 262,144 across all rooms. New
@@ -367,11 +380,18 @@ new WebSocket("wss://your-relay.fly.dev/Mu5h6Z");
 
 Each peer probe includes the target's `?instance=` pin so a miss returns a local 404 without further probes. Without `FLY_APP_NAME`, the server ignores routing hints and handles all requests locally, even when `INSTANCE_ID` and `REGION` are set.
 
+Rust gives DNS and sibling probes a single three-second deadline and looks
+up only private IPv6 addresses. Known owner pins bypass discovery. A Rust
+replay destination must contain only ASCII letters, digits and hyphens.
+
 When a pin points to a retired machine and Fly falls back to the relay, HTTP requests receive a 302 redirect with `instance` removed. WebSocket upgrades proceed locally, so a client can receive "Room not found" on join. Fly can reject malformed machine IDs before fallback.
 
 ### Room code region encoding
 
 When `FLY_APP_NAME` is set and the region appears in `regions.ts`, the top 5 bits of the room code encode the region index so any peer can route a `/<code>` or `/room/<code>` request directly to the home region. Otherwise the full 35-bit space is random and region routing is skipped.
+
+Keep retired entries in both `regions.ts` and `src/protocol.rs`. Their
+positions are part of the room-code format across rolling deployments.
 
 ### Dashboard default
 

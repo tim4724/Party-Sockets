@@ -1,31 +1,30 @@
-use crate::App;
+use crate::{
+    App,
+    inbound::{self, Socket},
+};
 use futures_util::{SinkExt, StreamExt};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
-use std::io::{self, IoSlice};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
+    io::{self, IoSlice},
     rc::Rc,
+    task::Poll,
     time::Duration,
 };
 use tokio::{
     net::TcpStream,
     sync::Notify,
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 use tokio_tungstenite::tungstenite::protocol::frame::{
     FrameHeader,
     coding::{Data, OpCode},
 };
-use tokio_tungstenite::{
-    WebSocketStream,
-    tungstenite::{
-        Message, Utf8Bytes,
-        protocol::{CloseFrame, Role, WebSocketConfig},
-    },
-};
+use tokio_tungstenite::tungstenite::{Error as WsError, Message, Utf8Bytes, protocol::CloseFrame};
 
+const PING: Duration = Duration::from_secs(5);
 const MAX_BACKLOG: usize = 256 * 1024;
 const MAX_TOTAL: usize = 32 * 1024 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -72,6 +71,7 @@ impl Text {
 
 #[derive(Default)]
 pub struct Backlog {
+    incoming: Cell<usize>,
     bytes: Cell<usize>,
     closing: Cell<usize>,
 }
@@ -114,7 +114,7 @@ pub struct Peer {
     pub origin: String,
     queue: RefCell<VecDeque<Text>>,
     ready: Notify,
-    closing: Cell<Option<(u16, &'static str)>>,
+    closing: Cell<Option<(u16, &'static str, Instant)>>,
     bytes: Cell<usize>,
     blocked: Cell<bool>,
     total: Rc<Backlog>,
@@ -168,10 +168,18 @@ impl Peer {
 
     pub fn close(&self, code: u16, reason: &'static str) {
         if self.closing.get().is_none() {
-            self.closing.set(Some((code, reason)));
+            self.closing
+                .set(Some((code, reason, Instant::now() + WRITE_TIMEOUT)));
             self.total.closing.set(self.total.closing.get() + 1);
             self.ready.notify_one();
         }
+    }
+
+    fn stall_deadline(&self) -> Instant {
+        let stall = Instant::now() + WRITE_TIMEOUT;
+        self.closing
+            .get()
+            .map_or(stall, |(_, _, end)| end.min(stall))
     }
 
     fn write_some(&self, stream: &TcpStream, offset: &mut usize) -> io::Result<()> {
@@ -215,39 +223,74 @@ impl Drop for Peer {
     }
 }
 
-type Socket = WebSocketStream<TcpStream>;
-
 enum Event {
     Read(Message),
     Write,
+    Reject(u16, &'static str),
     End,
 }
 
-async fn next_event(ws: &mut Socket, peer: &Peer) -> Event {
-    tokio::select! {
-        biased;
-        _ = peer.ready.notified() => Event::Write,
-        message = ws.next(), if !peer.is_closing() => match message {
-            Some(Ok(message)) => Event::Read(message),
-            _ => Event::End,
-        },
+fn incoming(result: Option<Result<Message, WsError>>) -> Event {
+    match result {
+        Some(Ok(message)) => Event::Read(message),
+        Some(Err(WsError::Capacity(_))) => Event::Reject(1009, "message too large"),
+        Some(Err(WsError::Io(e))) if e.kind() == io::ErrorKind::OutOfMemory => {
+            Event::Reject(1013, "server busy")
+        }
+        Some(Err(WsError::Io(e))) if e.kind() == io::ErrorKind::TimedOut => {
+            Event::Reject(1013, "message timeout")
+        }
+        _ => Event::End,
     }
 }
 
 // Read controller inputs while waiting for the socket to become writable.
 // Tungstenite may send a pong while reading, so only read at a frame boundary.
-async fn resume(ws: &mut Socket, peer: &Peer, offset: usize) -> Event {
-    use std::{future::poll_fn, task::Poll};
-    poll_fn(|cx| match ws.get_ref().poll_write_ready(cx) {
+async fn resume(ws: &mut Socket<'_>, peer: &Peer, offset: usize) -> Event {
+    use std::future::poll_fn;
+    poll_fn(|cx| match ws.get_ref().stream.poll_write_ready(cx) {
         Poll::Ready(Ok(())) => Poll::Ready(Event::Write),
         Poll::Ready(Err(_)) => Poll::Ready(Event::End),
-        Poll::Pending if offset != 0 || peer.is_closing() => Poll::Pending,
-        Poll::Pending => ws.poll_next_unpin(cx).map(|result| match result {
-            Some(Ok(message)) => Event::Read(message),
-            _ => Event::End,
-        }),
+        Poll::Pending if peer.is_closing() => Poll::Pending,
+        // A partial outgoing frame prevents polling the reader. Still
+        // enforce its deadline, dropping the stream at an unsafe boundary.
+        Poll::Pending if offset != 0 && ws.get_mut().expired(cx) => Poll::Ready(Event::End),
+        Poll::Pending if offset != 0 => Poll::Pending,
+        Poll::Pending => ws.poll_next_unpin(cx).map(incoming),
     })
     .await
+}
+
+enum Heartbeat {
+    Active(Instant),
+    AwaitingReply,
+}
+
+impl Heartbeat {
+    fn blocked(&mut self, offset: usize) {
+        // A partial frame can prevent reading a pending pong.
+        if offset != 0 && matches!(self, Self::AwaitingReply) {
+            *self = Self::Active(Instant::now() - PING);
+        }
+    }
+
+    // The timer is deferred during backpressure. Start the reply interval
+    // only after a ping has actually been sent.
+    async fn tick(&mut self, ws: &mut Socket<'_>) -> Option<Instant> {
+        let Self::Active(last_read) = *self else {
+            return None;
+        };
+        let next = last_read + PING;
+        if next > Instant::now() {
+            return Some(next);
+        }
+        timeout(WRITE_TIMEOUT, ws.send(Message::Ping(Default::default())))
+            .await
+            .ok()?
+            .ok()?;
+        *self = Self::AwaitingReply;
+        Some(Instant::now() + PING)
+    }
 }
 
 pub async fn serve(app: Rc<App>, socket: Upgraded, origin: String) {
@@ -255,29 +298,15 @@ pub async fn serve(app: Rc<App>, socket: Upgraded, origin: String) {
     let Ok(parts) = socket.downcast::<TokioIo<TcpStream>>() else {
         return;
     };
-    let config = WebSocketConfig::default()
-        .read_buffer_size(512)
-        .write_buffer_size(8192)
-        .max_message_size(Some(16 << 20))
-        .max_frame_size(Some(16 << 20));
-    let mut ws = Socket::from_partially_read(
-        parts.io.into_inner(),
-        parts.read_buf.to_vec(),
-        Role::Server,
-        Some(config),
-    )
-    .await;
-    drop(parts.read_buf);
     let peer = {
         let mut relay = app.relay.borrow_mut();
         relay.counters.origin(&origin).connections += 1;
         Rc::new(Peer::new(origin, relay.queued.clone()))
     };
+    let mut ws = inbound::open(parts.io.into_inner(), parts.read_buf, &peer.total.incoming).await;
     let mut slot = None;
-    let mut last_seen = Instant::now();
-    const PING: Duration = Duration::from_secs(5);
-    const IDLE: Duration = Duration::from_secs(10);
-    let timer = sleep_until(last_seen + PING);
+    let mut heartbeat = Heartbeat::Active(Instant::now());
+    let timer = sleep_until(Instant::now() + PING);
     tokio::pin!(timer);
     let mut offset = 0;
     let mut write_deadline = None;
@@ -287,36 +316,32 @@ pub async fn serve(app: Rc<App>, socket: Upgraded, origin: String) {
             if Instant::now() >= deadline {
                 break;
             }
-            tokio::time::timeout_at(deadline, resume(&mut ws, &peer, offset))
+            timeout_at(deadline, resume(&mut ws, &peer, offset))
                 .await
                 .unwrap_or(Event::End)
         } else {
             tokio::select! {
                 biased;
-                _ = &mut timer => {
-                    let idle = last_seen.elapsed();
-                    if idle >= IDLE { break; }
-                    if idle >= PING {
-                        let ping = ws.send(Message::Ping(Default::default()));
-                        if !matches!(timeout(WRITE_TIMEOUT, ping).await, Ok(Ok(()))) { break; }
-                        timer.as_mut().reset(last_seen + IDLE);
-                    } else {
-                        timer.as_mut().reset(last_seen + PING);
-                    }
+                _ = &mut timer, if !peer.is_closing() => {
+                    let Some(next) = heartbeat.tick(&mut ws).await else { break };
+                    timer.as_mut().reset(next);
                     continue;
                 }
-                event = next_event(&mut ws,&peer) => event,
+                _ = peer.ready.notified() => Event::Write,
+                message = ws.next(), if !peer.is_closing() => incoming(message),
             }
         };
         match event {
             Event::End => break,
+            Event::Reject(code, reason) => peer.close(code, reason),
             Event::Write => {
                 while !peer.queue.borrow().is_empty() {
-                    match peer.write_some(ws.get_ref(), &mut offset) {
+                    match peer.write_some(&ws.get_ref().stream, &mut offset) {
                         Ok(()) => write_deadline = None,
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             peer.blocked.set(true);
-                            write_deadline.get_or_insert_with(|| Instant::now() + WRITE_TIMEOUT);
+                            heartbeat.blocked(offset);
+                            write_deadline.get_or_insert_with(|| peer.stall_deadline());
                             continue 'session;
                         }
                         Err(_) => break 'session,
@@ -324,17 +349,18 @@ pub async fn serve(app: Rc<App>, socket: Upgraded, origin: String) {
                 }
                 peer.blocked.set(false);
                 write_deadline = None;
-                if let Some((code, reason)) = peer.closing.get() {
+                if let Some((code, reason, end)) = peer.closing.get() {
                     let frame = CloseFrame {
                         code: code.into(),
                         reason: Utf8Bytes::from_static(reason),
                     };
-                    let _ = timeout(WRITE_TIMEOUT, ws.close(Some(frame))).await;
+                    let _ = timeout_at(end, ws.close(Some(frame))).await;
                     break;
                 }
             }
             Event::Read(message) => {
-                last_seen = Instant::now();
+                ws.get_mut().received(&message);
+                heartbeat = Heartbeat::Active(Instant::now());
                 match message {
                     Message::Text(text) => app
                         .relay
@@ -371,6 +397,41 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn delayed_heartbeat_still_offers_a_full_reply_interval() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let total = Cell::new(0);
+        let mut ws = inbound::open(server, bytes::Bytes::new(), &total).await;
+        ws.get_ref().stream.writable().await.unwrap();
+        let mut heartbeat = Heartbeat::Active(Instant::now());
+        // A series of partial writes prevented the timer from being polled.
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let deadline = heartbeat.tick(&mut ws).await.unwrap();
+        assert_eq!(deadline, Instant::now() + PING);
+        assert!(matches!(heartbeat, Heartbeat::AwaitingReply));
+        heartbeat.blocked(0);
+        assert!(matches!(heartbeat, Heartbeat::AwaitingReply));
+        heartbeat.blocked(1);
+        tokio::time::advance(PING).await;
+        assert_eq!(heartbeat.tick(&mut ws).await, Some(Instant::now() + PING));
+        tokio::time::advance(PING).await;
+        assert!(heartbeat.tick(&mut ws).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_cannot_extend_a_terminal_close() {
+        let peer = Peer::new(String::new(), Rc::default());
+        peer.close(1013, "slow consumer");
+        let end = peer.stall_deadline();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        peer.close(4001, "room closed");
+        assert_eq!(peer.stall_deadline(), end);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn first_frame_wakes_writer_without_waiting_for_a_timer() {
         let peer = Peer::new("x".into(), Rc::default());
         let start = Instant::now();
@@ -385,6 +446,7 @@ mod tests {
     async fn blocked_output_still_accepts_inputs_at_frame_boundaries() {
         use futures_util::FutureExt;
         use tokio::net::TcpSocket;
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
 
         let listener = TcpSocket::new_v4().unwrap();
         listener.set_send_buffer_size(4096).unwrap();
@@ -397,16 +459,17 @@ mod tests {
             .await
             .unwrap();
         let (server, _) = listener.accept().await.unwrap();
-        let mut ws = Socket::from_raw_socket(server, Role::Server, None).await;
-        let mut client = Socket::from_raw_socket(conn, Role::Client, None).await;
+        let total = Cell::new(0);
+        let mut ws = inbound::open(server, bytes::Bytes::new(), &total).await;
+        let mut client = WebSocketStream::from_raw_socket(conn, Role::Client, None).await;
         let peer = Peer::new("x".into(), Rc::default());
         client.send(Message::text("input")).await.unwrap();
-        ws.get_ref().readable().await.unwrap();
+        ws.get_ref().stream.readable().await.unwrap();
 
         // Fill only the download direction. The client never drains it.
         timeout(Duration::from_secs(2), async {
             loop {
-                match ws.get_ref().try_write(&[0; 8192]) {
+                match ws.get_ref().stream.try_write(&[0; 8192]) {
                     Ok(_) => continue,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
                     Err(e) => panic!("{e}"),
@@ -458,7 +521,10 @@ mod tests {
             slow.text(text.clone());
         }
         fast.text(text.clone());
-        assert_eq!(slow.closing.get(), Some((1013, "slow consumer")));
+        assert_eq!(
+            slow.closing.get().map(|(code, reason, _)| (code, reason)),
+            Some((1013, "slow consumer"))
+        );
         assert!(slow.bytes.get() <= MAX_BACKLOG);
         assert!(fast.closing.get().is_none());
         assert!(!total.drained());
@@ -477,7 +543,10 @@ mod tests {
         peer.text("hello".to_string().into());
         peer.close(4001, "room closed");
         assert!(peer.queue.borrow().is_empty());
-        assert_eq!(peer.closing.get(), Some((1013, "server busy")));
+        assert_eq!(
+            peer.closing.get().map(|(code, reason, _)| (code, reason)),
+            Some((1013, "server busy"))
+        );
         assert_eq!(total.bytes.get(), MAX_TOTAL);
     }
 }
