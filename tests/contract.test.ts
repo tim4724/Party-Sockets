@@ -66,6 +66,7 @@ test("room lookup, controller URL, live counts and final disconnect", async () =
   await host.receive({ type: "peer_joined", index: 1 });
   const info = await relay.get(`/room/${room}`);
   expect(info.status).toBe(200);
+  expect((await relay.get(`/room/${room}`, { "fly-replay-failed": "reason=timeout" })).status).toBe(200);
   expect(info.headers.get("x-instance-id")).toBe("relay-1");
   expect(info.headers.get("access-control-allow-origin")).toBe("*");
   expect(await info.json()).toEqual({
@@ -408,6 +409,24 @@ test("Fly keeps every historical region index stable", async () => {
   }
 });
 
+test("inconclusive discovery returns 503 before lookup or WebSocket join", async () => {
+  // An overlong DNS label fails locally without relying on network access.
+  const relay = await start({ FLY_APP_NAME: "x".repeat(64) });
+  const code = "ApJFDR"; // fra, region index 6, body 0
+  const lookup = await relay.get(`/room/${code}`);
+  expect(lookup.status).toBe(503);
+  expect(lookup.headers.get("access-control-allow-origin")).toBe("*");
+  expect(await lookup.json()).toEqual({ error: "Routing temporarily unavailable" });
+  const join = await relay.get(`/${code}`, { connection: "Upgrade", upgrade: "websocket" });
+  expect(join.status).toBe(503);
+  expect((await relay.get(`/room/${code}?instance=relay-1`)).status).toBe(404);
+  const { room } = await create(relay, 2, "https://play.example/{room}?pbp=web#{instance}");
+  const info = await relay.get(`/room/${room}`);
+  expect((await info.json()).url).toBe(`https://play.example/${room}?pbp=web#relay-1`);
+  const metrics = await (await relay.get("/metrics")).text();
+  expect(metrics).toMatch(/^party_sockets_discovery_failures_total\{[^}]+\} 2$/m);
+});
+
 test("Fly routes room codes and pins without replay loops", async () => {
   const relay = await start({ FLY_APP_NAME: "contract-test", DASHBOARD_URL: "https://dashboard.example/" });
   const { room } = await create(relay);
@@ -424,13 +443,33 @@ test("Fly routes room codes and pins without replay loops", async () => {
   const pin = await relay.get(`/${remote}?instance=other`);
   expect(pin.status).toBe(409);
   expect(pin.headers.get("fly-replay")).toBe("instance=other;timeout=5s;fallback=force_self");
-  const fallback = { "fly-replay-src": "instance=other" };
+  const source = { "fly-replay-src": "instance=other;region=lhr" };
+  expect((await relay.get(`/room/${room}`, source)).status).toBe(200);
+  expect((await relay.get(`/room/${remote}`, source)).headers.get("fly-replay"))
+    .toBe("region=iad;timeout=5s;fallback=force_self");
+  const fallback = { "fly-replay-failed": "instance=other;reason=no_candidate;elapsed_ms=42" };
   const clean = await relay.get("/health?instance=other&keep=yes", fallback);
   expect(clean.status).toBe(302);
   expect(clean.headers.get("location")).toBe("/health?keep=yes");
-  const miss = await relay.get(`/room/${remote}`, { "fly-replay-src": "region=iad" });
-  expect(miss.status).toBe(404);
-  expect(miss.headers.has("fly-replay")).toBe(false);
+  expect(clean.headers.get("access-control-allow-origin")).toBe("*");
+  const failed = { "fly-replay-failed": "region=iad;reason=timeout;elapsed_ms=5000" };
+  const upgrade = { connection: "Upgrade", upgrade: "websocket" };
+  for (const [path, headers] of [
+    [`/room/${remote}`, failed],
+    [`/room/${room}`, { ...source, ...fallback }],
+    [`/${remote}`, { ...upgrade, ...failed }],
+    [`/${room}?instance=other`, { ...upgrade, ...fallback }],
+  ] as const) {
+    const unavailable = await relay.get(path, headers);
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.headers.has("fly-replay")).toBe(false);
+    expect(unavailable.headers.get("access-control-allow-origin")).toBe("*");
+    expect(await unavailable.json()).toEqual({ error: "Routing temporarily unavailable" });
+  }
+  const metrics = await (await relay.get("/metrics")).text();
+  expect(metrics).toMatch(/^party_sockets_replay_failures_total\{[^}]+\} 5$/m);
+  expect(metrics).not.toContain("elapsed_ms");
+  expect(metrics).not.toContain(room);
   const dashboard = await relay.get("/");
   expect(dashboard.status).toBe(302);
   expect(dashboard.headers.get("location")).toBe("https://dashboard.example/");

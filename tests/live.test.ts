@@ -56,6 +56,20 @@ async function create(instance?: string, maxClients = 2) {
 }
 
 describe.skipIf(!LIVE)("live", () => {
+  // Run before other tests wake machines. Set LIVE_MACHINES to a suspended
+  // pair for a cold-start check. Never stop machines hosting real games.
+  const owner = machines.find(m => m.region && machines.some(p => p.region === m.region && p.id !== m.id));
+  test.skipIf(!owner)("first lookup through a same-region sibling reaches the owner", async () => {
+    const sibling = machines.find(m => m.region === owner!.region && m.id !== owner!.id)!;
+    const { room, instance } = await create(owner!.id);
+    expect(instance).toBe(owner!.id);
+    const res = await fetch(`${LIVE}/room/${room}`, {
+      headers: { "fly-force-instance-id": sibling.id },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-instance-id")).toBe(instance);
+  }, 30000);
+
   test("/health returns ok", async () => {
     const res = await fetch(`${LIVE}/health`);
     expect(res.status).toBe(200);

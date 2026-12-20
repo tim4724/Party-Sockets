@@ -12,6 +12,8 @@ pub struct Counts {
 
 #[derive(Default)]
 pub struct Counters {
+    pub replay_failures: u64,
+    pub discovery_failures: u64,
     tracked: HashMap<String, Counts>,
     overflow: Counts,
 }
@@ -115,6 +117,18 @@ pub fn render(cfg: &Config, relay: &Relay) -> String {
         "gauge",
         "Live rooms",
         relay.rooms.len()
+    );
+    metric!(
+        "party_sockets_discovery_failures_total",
+        "counter",
+        "Room searches rejected or unresolved after peer discovery",
+        counters.discovery_failures
+    );
+    metric!(
+        "party_sockets_replay_failures_total",
+        "counter",
+        "Requests returned by Fly after a failed replay",
+        counters.replay_failures
     );
     metric!(
         "party_sockets_origins_tracked",

@@ -1,12 +1,28 @@
 use crate::{App, Response, reply};
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use hickory_resolver::proto::rr::RData;
+use hickory_resolver::{
+    ResolverBuilder, TokioResolver,
+    net::{NetError, runtime::TokioRuntimeProvider},
+    proto::rr::RData,
+};
 use http_body_util::Empty;
-use hyper::{Request, client::conn::http1};
+use hyper::{Request, StatusCode, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use std::time::Duration;
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    net::TcpStream,
+    time::{sleep, timeout},
+};
+
+pub fn resolver(
+    mut builder: ResolverBuilder<TokioRuntimeProvider>,
+) -> Result<TokioResolver, NetError> {
+    // A peer can wake between lookups. Refresh the roster and negative
+    // address answers on every attempt, even before their TTL expires.
+    builder.options_mut().cache_size = 0;
+    builder.build()
+}
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -25,23 +41,39 @@ pub fn replay(kind: &str, destination: &str) -> Response {
     res
 }
 
-fn siblings<'a>(txt: &'a str, region: &str, instance: &str) -> Vec<&'a str> {
-    txt.split(',')
-        .filter_map(|row| {
-            let mut fields = row.split_whitespace();
-            let id = fields.next()?;
-            (fields.next()? == region && id != instance && valid_id(id)).then_some(id)
-        })
-        .collect()
+fn siblings<'a>(txt: &'a str, region: &str, instance: &str) -> Result<Vec<&'a str>, ()> {
+    let mut peers = Vec::new();
+    let mut local = false;
+    for row in txt.split(',') {
+        let mut fields = row.split_whitespace();
+        let id = fields.next().filter(|s| valid_id(s)).ok_or(())?;
+        if fields.next().ok_or(())? == region {
+            if id == instance {
+                local = true;
+            } else {
+                peers.push(id);
+            }
+        }
+    }
+    // A region missing entirely from DNS cannot confirm a miss. A roster
+    // listing only us is normal when the other machine is suspended.
+    if !local && peers.is_empty() {
+        return Err(());
+    }
+    Ok(peers)
 }
 
-async fn probe(stream: TcpStream, host: &str, code: &str, id: &str) -> Option<()> {
-    let (mut client, conn) = http1::handshake(TokioIo::new(stream)).await.ok()?;
+type Lookup = Result<Option<String>, ()>;
+
+async fn probe(stream: TcpStream, host: &str, code: &str, id: &str) -> Lookup {
+    let (mut client, conn) = http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| ())?;
     // The pinned path avoids recursive sibling probes on a miss.
     let req = Request::get(format!("/room/{code}?instance={id}"))
         .header("host", host)
         .body(Empty::<Bytes>::new())
-        .ok()?;
+        .map_err(|_| ())?;
     let response = client.send_request(req);
     tokio::pin!(response);
     // A Connection: close response can finish both futures in the same poll.
@@ -49,57 +81,72 @@ async fn probe(stream: TcpStream, host: &str, code: &str, id: &str) -> Option<()
         result = &mut response => result,
         _ = conn => response.await,
     };
-    result.ok()?.status().is_success().then_some(())
+    match result.map_err(|_| ())?.status() {
+        StatusCode::OK => Ok(Some(id.to_owned())),
+        StatusCode::NOT_FOUND => Ok(None),
+        _ => Err(()),
+    }
 }
 
-pub async fn find(app: &App, code: &str) -> Option<String> {
-    // DNS and peer probes share one three-second deadline.
-    timeout(Duration::from_secs(3), discover(app, code))
-        .await
-        .ok()
-        .flatten()
+pub async fn find(app: &App, code: &str) -> Lookup {
+    // Never queue requests. Both attempts and the delay share one slot and deadline.
+    let _slot = app.searches.try_acquire().map_err(|_| ())?;
+    timeout(Duration::from_secs(3), async {
+        if let Ok(found) = discover(app, code).await {
+            return Ok(found);
+        }
+        sleep(Duration::from_millis(rand::random_range(100..=200))).await;
+        discover(app, code).await
+    })
+    .await
+    .map_err(|_| ())?
 }
 
-async fn discover(app: &App, code: &str) -> Option<String> {
+async fn discover(app: &App, code: &str) -> Lookup {
     let cfg = &app.cfg;
-    let dns = app.dns.as_ref()?;
+    let dns = app.dns.as_ref().ok_or(())?;
     let records = dns
         .txt_lookup(format!("vms.{}.internal.", cfg.fly))
         .await
-        .ok()?;
+        .map_err(|_| ())?;
     let mut txt = String::new();
     for answer in records.answers() {
         let RData::TXT(record) = &answer.data else {
             continue;
         };
+        if !txt.is_empty() {
+            txt.push(',');
+        }
         for bytes in &record.txt_data {
-            txt.push_str(std::str::from_utf8(bytes).ok()?);
+            txt.push_str(std::str::from_utf8(bytes).map_err(|_| ())?);
         }
     }
     let mut probes = FuturesUnordered::new();
-    for id in siblings(&txt, &cfg.region, &cfg.instance) {
+    for id in siblings(&txt, &cfg.region, &cfg.instance)? {
         probes.push(async move {
             let name = format!("{id}.vm.{}.internal", cfg.fly);
-            let ips = dns.ipv6_lookup(format!("{name}.")).await.ok()?;
+            let ips = dns.ipv6_lookup(format!("{name}.")).await.map_err(|_| ())?;
             for answer in ips.answers() {
                 let RData::AAAA(ip) = &answer.data else {
                     continue;
                 };
                 if let Ok(stream) = TcpStream::connect((ip.0, cfg.port)).await {
-                    probe(stream, &format!("{name}:{}", cfg.port), code, id).await?;
-                    return Some(id.to_owned());
+                    return probe(stream, &format!("{name}:{}", cfg.port), code, id).await;
                 }
             }
-            None
+            Err(())
         });
     }
     // Dropping the remaining futures cancels their pending TCP connections.
-    while let Some(found) = probes.next().await {
-        if found.is_some() {
-            return found;
+    let mut outcome = Ok(None);
+    while let Some(result) = probes.next().await {
+        match result {
+            Ok(Some(_)) => return result,
+            Ok(None) => (),
+            Err(()) => outcome = Err(()),
         }
     }
-    None
+    outcome
 }
 
 #[cfg(test)]
@@ -117,57 +164,74 @@ mod tests {
     #[test]
     fn only_local_siblings() {
         assert_eq!(
-            siblings("one fra, two iad,three fra,invalid, four fra", "fra", "one"),
+            siblings("one fra, two iad,three fra, four fra", "fra", "one").unwrap(),
             ["three", "four"]
         );
-    }
-
-    #[tokio::test]
-    async fn pinned_probe_handles_connection_close_and_misses() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for status in [200, 404, 409] {
-            let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
-            let client = TcpStream::connect(listener.local_addr().unwrap())
-                .await
-                .unwrap();
-            let server = async {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut head = Vec::new();
-                while !head.ends_with(b"\r\n\r\n") {
-                    head.push(stream.read_u8().await.unwrap());
-                }
-                assert!(head.starts_with(b"GET /room/ABCDEF?instance=peer HTTP/1.1\r\n"));
-                stream.write_all(format!("HTTP/1.1 {status} test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-            };
-            let (result, _) = tokio::join!(
-                probe(client, "peer.vm.test.internal", "ABCDEF", "peer"),
-                server
-            );
-            assert_eq!(result.is_some(), status == 200);
+        assert_eq!(siblings("one fra,two iad", "fra", "one"), Ok(vec![]));
+        for txt in ["", "two iad", "one fra,invalid"] {
+            assert_eq!(siblings(txt, "fra", "one"), Err(()));
         }
     }
 
-    // Exercise real DNS packets and the IPv6 HTTP probe on loopback. The
-    // sibling address has only an AAAA record, like a Fly 6PN address.
+    enum Peer {
+        Http(&'static [u16]),
+        Waking,
+        DnsError,
+        Refused,
+        Slow,
+        Busy,
+    }
+
     #[tokio::test]
-    async fn discovers_ipv6_peer_from_split_txt_record() {
+    async fn only_explicit_misses_are_negative() {
+        assert_eq!(lookup(Peer::Http(&[200])).await, Ok(Some("two".into())));
+        assert_eq!(lookup(Peer::Http(&[404])).await, Ok(None));
+        assert_eq!(lookup(Peer::Http(&[409, 503])).await, Err(()));
+    }
+
+    #[tokio::test]
+    async fn lookup_sees_peer_that_woke_before_dns_ttl_expired() {
+        assert_eq!(lookup(Peer::Waking).await, Ok(Some("two".into())));
+    }
+
+    #[tokio::test]
+    async fn transient_failure_recovers_on_second_probe() {
         assert_eq!(
-            lookup_with_delay(Duration::ZERO).await.as_deref(),
-            Some("two")
+            lookup(Peer::Http(&[503, 200])).await,
+            Ok(Some("two".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn dns_and_connection_errors_are_inconclusive() {
+        assert_eq!(lookup(Peer::DnsError).await, Err(()));
+        assert_eq!(lookup(Peer::Refused).await, Err(()));
     }
 
     #[tokio::test]
     async fn discovery_deadline_includes_dns_time() {
-        // Each phase would fit in a separate three-second timeout.
-        assert_eq!(lookup_with_delay(Duration::from_millis(1800)).await, None);
+        assert_eq!(lookup(Peer::Slow).await, Err(()));
     }
 
-    async fn lookup_with_delay(delay: Duration) -> Option<String> {
+    #[tokio::test]
+    async fn busy_relay_does_not_queue_another_lookup() {
+        assert_eq!(
+            timeout(Duration::from_secs(1), lookup(Peer::Busy))
+                .await
+                .unwrap(),
+            Err(())
+        );
+    }
+
+    // Exercise real DNS packets, split TXT records and IPv6 HTTP on loopback.
+    async fn lookup(peer: Peer) -> Lookup {
+        let delay = if matches!(peer, Peer::Slow) {
+            Duration::from_millis(1800)
+        } else {
+            Duration::ZERO
+        };
         use hickory_resolver::{
-            TokioResolver,
             config::{NameServerConfig, ResolverConfig},
-            net::runtime::TokioRuntimeProvider,
             proto::{
                 op::Message,
                 rr::{
@@ -184,11 +248,10 @@ mod tests {
         let addr = udp.local_addr().unwrap();
         let mut ns = NameServerConfig::udp(addr.ip());
         ns.connections[0].port = addr.port();
-        let dns = TokioResolver::builder_with_config(
+        let dns = resolver(TokioResolver::builder_with_config(
             ResolverConfig::from_name_servers(vec![ns]),
             TokioRuntimeProvider::default(),
-        )
-        .build()
+        ))
         .unwrap();
         let tcp = TcpListener::bind("[::1]:0").await.unwrap();
         let app = App {
@@ -202,18 +265,34 @@ mod tests {
             },
             relay: Default::default(),
             dns: Some(dns),
+            searches: tokio::sync::Semaphore::new(1),
         };
+        if matches!(peer, Peer::Busy) {
+            let _slot = app.searches.try_acquire().unwrap();
+            return find(&app, "ABCDEF").await;
+        }
         let nameserver = async {
             let mut buf = [0; 1024];
+            let mut waking = matches!(peer, Peer::Waking);
             let ready = tokio::time::Instant::now() + delay;
             loop {
                 let (n, from) = udp.recv_from(&mut buf).await.unwrap();
                 let mut reply = Message::from_vec(&buf[..n]).unwrap().into_response();
+                if matches!(peer, Peer::DnsError) {
+                    reply.metadata.response_code =
+                        hickory_resolver::proto::op::ResponseCode::NXDomain;
+                    udp.send_to(&reply.to_vec().unwrap(), from).await.unwrap();
+                    continue;
+                }
                 let query = &reply.queries[0];
                 let data = match (
                     query.name.to_string().to_lowercase().as_str(),
                     query.query_type,
                 ) {
+                    ("vms.test.internal.", RecordType::TXT) if waking => {
+                        waking = false;
+                        RData::TXT(TXT::try_new([b"one fra".as_slice()].into_iter()).unwrap())
+                    }
                     ("vms.test.internal.", RecordType::TXT) => {
                         // Retries share the same simulated outage.
                         tokio::time::sleep_until(ready).await;
@@ -229,35 +308,44 @@ mod tests {
                     }
                     _ => panic!("unexpected lookup {query:?}"),
                 };
-                reply.add_answer(Record::from_rdata(query.name.clone(), 1, data));
+                reply.add_answer(Record::from_rdata(query.name.clone(), 30, data));
                 udp.send_to(&reply.to_vec().unwrap(), from).await.unwrap();
             }
         };
         let sibling = async {
-            let (mut stream, _) = tcp.accept().await.unwrap();
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                head.push(stream.read_u8().await.unwrap());
+            let statuses = match peer {
+                Peer::Http(statuses) => statuses,
+                Peer::Slow | Peer::Waking => &[200][..],
+                _ => {
+                    drop(tcp);
+                    return;
+                }
+            };
+            for status in statuses {
+                let (mut stream, _) = tcp.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                assert!(head.starts_with(b"GET /room/ABCDEF?instance=two HTTP/1.1\r\n"));
+                if !delay.is_zero() {
+                    // Both phases would fit in separate three-second timeouts.
+                    assert_eq!(
+                        timeout(delay, stream.read(&mut [0]))
+                            .await
+                            .unwrap()
+                            .unwrap(),
+                        0
+                    );
+                    return;
+                }
+                stream.write_all(format!("HTTP/1.1 {status} test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
             }
-            assert!(head.starts_with(b"GET /room/ABCDEF?instance=two HTTP/1.1\r\n"));
-            if !delay.is_zero() {
-                // The shared deadline should cancel the pending HTTP probe.
-                let mut byte = [0];
-                assert_eq!(
-                    timeout(delay, stream.read(&mut byte))
-                        .await
-                        .unwrap()
-                        .unwrap(),
-                    0
-                );
-                return;
-            }
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
-                .await
-                .unwrap();
         };
         let traffic = async {
+            if matches!(peer, Peer::Waking) {
+                assert_eq!(find(&app, "ABCDEF").await, Ok(None));
+            }
             let (found, _) = tokio::join!(find(&app, "ABCDEF"), sibling);
             found
         };

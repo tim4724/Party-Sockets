@@ -644,6 +644,110 @@
           "refId": "A"
         }
       ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "Room discovery failures per minute",
+      "description": "Unresolved peer searches and searches rejected at capacity. A successful retry and a confirmed missing room both count as zero. Grouped by the reporting region.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 36,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
+          },
+          "min": 0,
+          "unit": "short"
+        }
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (region) (rate(party_sockets_discovery_failures_total{region=~\"(?i)$region\"}[$__rate_interval])) * 60",
+          "legendFormat": "{{region}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "Fly replay failures per minute",
+      "description": "Requests returned to the original machine after a failed Fly replay. Includes redirects that remove a stale pin. Grouped by the reporting region.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 36,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
+          },
+          "min": 0,
+          "unit": "short"
+        }
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (region) (rate(party_sockets_replay_failures_total{region=~\"(?i)$region\"}[$__rate_interval])) * 60",
+          "legendFormat": "{{region}}",
+          "refId": "A"
+        }
+      ]
     }
   ],
   "refresh": "30s",
@@ -720,6 +824,6 @@
   "timezone": "",
   "title": "Party-Sockets",
   "uid": "party-sockets",
-  "version": 4,
+  "version": 5,
   "weekStart": ""
 }

@@ -16,6 +16,7 @@ use std::{cell::RefCell, convert::Infallible, env, rc::Rc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     signal::unix::{SignalKind, signal},
+    sync::Semaphore,
     task::{LocalSet, spawn_local},
     time::{Instant, interval},
 };
@@ -73,6 +74,7 @@ struct App {
     cfg: Config,
     relay: RefCell<Relay>,
     dns: Option<TokioResolver>,
+    searches: Semaphore,
 }
 
 type Response = hyper::Response<Full<Bytes>>;
@@ -90,6 +92,10 @@ fn json(status: u16, body: impl Into<Bytes>) -> Response {
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
+    cors(res)
+}
+
+fn cors(mut res: Response) -> Response {
     res.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         header::HeaderValue::from_static("*"),
@@ -106,6 +112,10 @@ fn redirect(location: &str) -> Response {
     res
 }
 
+fn unavailable() -> Response {
+    json(503, r#"{"error":"Routing temporarily unavailable"}"#)
+}
+
 async fn route(app: Rc<App>, mut req: Request<Incoming>) -> Response {
     let cfg = &app.cfg;
     let path = req.uri().path();
@@ -113,7 +123,6 @@ async fn route(app: Rc<App>, mut req: Request<Incoming>) -> Response {
         .headers()
         .get(header::UPGRADE)
         .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"websocket"));
-    let fallback = req.headers().contains_key("fly-replay-src");
     let query = req.uri().query().unwrap_or("").as_bytes();
     let pin = if cfg.fly.is_empty() {
         None
@@ -123,22 +132,27 @@ async fn route(app: Rc<App>, mut req: Request<Incoming>) -> Response {
             .map(|(_, v)| v)
             .filter(|s| !s.is_empty())
     };
-    if let Some(id) = &pin
-        && id != &cfg.instance
-    {
-        if !fallback {
-            return fly::replay("instance", id);
-        }
-        if !upgrade {
+    // fly-replay-src also accompanies successful hops. Only a failed replay
+    // forbids another hop, including a sibling replay in the home region.
+    if !cfg.fly.is_empty() && req.headers().contains_key("fly-replay-failed") {
+        app.relay.borrow_mut().counters.replay_failures += 1;
+        if !upgrade && pin.as_deref().is_some_and(|id| id != cfg.instance) {
             let mut clean = form_urlencoded::Serializer::new(String::new());
             clean.extend_pairs(form_urlencoded::parse(query).filter(|(k, _)| k != "instance"));
             let query = clean.finish();
-            return redirect(&if query.is_empty() {
+            let location = if query.is_empty() {
                 path.to_string()
             } else {
                 format!("{path}?{query}")
-            });
+            };
+            return cors(redirect(&location));
         }
+        return unavailable();
+    }
+    if let Some(id) = &pin
+        && id != &cfg.instance
+    {
+        return fly::replay("instance", id);
     }
 
     match path {
@@ -164,13 +178,17 @@ async fn route(app: Rc<App>, mut req: Request<Incoming>) -> Response {
             && let Some(region) = protocol::region_of(&code)
         {
             if region != cfg.region {
-                if !fallback {
-                    return fly::replay("region", region);
-                }
-            } else {
-                let local = app.relay.borrow().rooms.contains_key(code.as_ref());
-                if !local && let Some(id) = fly::find(&app, &code).await {
-                    return fly::replay("instance", &id);
+                return fly::replay("region", region);
+            }
+            let local = app.relay.borrow().rooms.contains_key(code.as_ref());
+            if !local {
+                match fly::find(&app, &code).await {
+                    Ok(Some(id)) => return fly::replay("instance", &id),
+                    Ok(None) => (),
+                    Err(()) => {
+                        app.relay.borrow_mut().counters.discovery_failures += 1;
+                        return unavailable();
+                    }
                 }
             }
         }
@@ -251,7 +269,7 @@ async fn run() -> std::io::Result<()> {
     cfg.port = listener.local_addr()?.port();
     let dns = if cfg.region_idx.is_some() {
         TokioResolver::builder_tokio()
-            .and_then(|b| b.build())
+            .and_then(fly::resolver)
             .inspect_err(|err| eprintln!("Fly peer discovery unavailable: {err}"))
             .ok()
     } else {
@@ -262,6 +280,7 @@ async fn run() -> std::io::Result<()> {
         cfg,
         relay: RefCell::default(),
         dns,
+        searches: Semaphore::new(32),
     });
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;

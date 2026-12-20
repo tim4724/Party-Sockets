@@ -92,9 +92,11 @@ ws.onclose = (event) => {
 };
 ```
 
+If a pinned WebSocket fails to open, check `GET /room/:code` without `instance`. On 200, reconnect using the room code alone. On 404, stop. On 503 or a network error, back off before trying again.
+
 ### Room lifetime
 
-A room ends in one of three ways, and in every case `GET /room/:code` starts returning **404** immediately, so stale join links stop resolving:
+A room ends in one of three ways. Once closed, it disappears from the owner immediately and a successful search returns **404**.
 
 - **The host closes it.** The host sends `close_room`; every member (the host included) receives WebSocket close `4001` / `"room closed"`.
 - **The host stays gone.** If the host's socket drops and no connection reclaims slot `0` within **2 minutes**, the room is torn down and remaining members get the same `4001` close. Within the window the room stays fully live, so a rebooting host device picks up right where it left off.
@@ -187,12 +189,14 @@ A generic controller (say a native app where the player types the room code) nee
 ```js
 ws.send(JSON.stringify({
   type: "create", clientId, maxClients: 4,
-  url: "https://play.example.com/{room}?instance={instance}",
+  url: "https://play.example.com/{room}#{instance}",
 }));
-// resolves to e.g. "https://play.example.com/Mu5h6Z?instance=00bb33ff"
+// resolves to e.g. "https://play.example.com/Mu5h6Z#00bb33ff"
 ```
 
-`{room}` fills in the code and `{instance}` the holding machine (for pinned reconnects); the host cannot supply these itself, since neither exists until create. The template must be an absolute `https:` URL, at most 512 bytes, free of spaces and control characters, with balanced braces and no other placeholders. Keep `{instance}` in the path or query, not the host, since it is empty when the relay runs outside Fly without `INSTANCE_ID`.
+The relay fills in `{room}` and `{instance}` when creating the room. In this example the controller reads the machine ID from the URL fragment and adds `?instance=00bb33ff` to its WebSocket URL. A launcher can open the returned controller URL unchanged after validating its destination.
+
+The template must be an absolute `https:` URL, at most 512 bytes, free of spaces and control characters, with balanced braces and no other placeholders. Keep `{instance}` in the path, query or fragment because it is empty when the relay runs outside Fly without `INSTANCE_ID`.
 
 ## Limits
 
@@ -222,10 +226,11 @@ Liveness probe.
 
 ### `GET /room/:code`
 
-Look up a room. The handling machine's ID is returned in the `X-Instance-Id` response header.
+Look up a room. The 200 and 404 responses include the handling machine's ID in the `X-Instance-Id` response header.
 
 - **200**, room found: `{ clients: number, maxClients: number, origin: string, url?: string }`
 - **404**, room not found: `{ error: "Room not found" }`
+- **503** when routing fails or the relay is at its search limit. The room may still exist.
 
 `origin` is the `Origin` header of the connection that created the room, or `unknown` if it sent none. `url` is the resolved [controller URL](#controller-url), if the host set one.
 
@@ -237,6 +242,8 @@ The server exposes these metrics in Prometheus text format.
 - `party_sockets_clients_by_origin` / `party_sockets_rooms_by_origin` show live counts for up to 100 origins ranked by connected clients.
 - `party_sockets_connections_total` / `party_sockets_rooms_created_total` keep individual counters for the first 100 origins to open a WebSocket in each process. Even a short connection reserves its label until restart. This keeps historical counts stable as live traffic changes.
 - `party_sockets_origins_tracked` reports how many origins have individual counters.
+- `party_sockets_replay_failures_total` counts requests Fly returns after a failed replay, including redirects that drop a stale pin. It uses only the common labels.
+- `party_sockets_discovery_failures_total` counts failed or rejected sibling searches once per request. A successful retry or a confirmed miss adds nothing.
 
 Each per-origin metric groups remaining origins under `__other__`. The origins in this group can differ between gauges and counters.
 
@@ -275,7 +282,7 @@ docker run --rm -p 3000:3000 party-sockets
 
 ## Dashboard
 
-Starter Grafana dashboard at [`ops/grafana-dashboard.json`](ops/grafana-dashboard.json). Import into Grafana with a Prometheus datasource.
+Import [`ops/grafana-dashboard.json`](ops/grafana-dashboard.json) into Grafana with a Prometheus datasource. The two routing panels show the average number of discovery and replay failures per minute by reporting region.
 
 ## Test
 
@@ -294,6 +301,8 @@ LIVE_URL=https://your-relay.example.com bun test ./tests/live.test.ts
 [The black-box suite](tests/contract.test.ts) starts a fresh relay process for each test. Set `RELAY_BIN` to test another executable, and `CONTRACT_SLOW=1` to include the real two-minute host disconnect timeout.
 
 The [live tests](tests/live.test.ts) verify routing between deployed Fly machines. They list the machines with the `fly` CLI, which needs auth. Pass `LIVE_MACHINES=id1:region1,id2:region2` to override. Multi-machine tests skip on single-machine deployments. The stale-instance test uses a retired machine ID for the default Fly app, `party-sockets`. For another app, set `FLY_APP_NAME`. The stale-instance test then skips unless `LIVE_STALE_INSTANCE` names a retired machine of that app.
+
+For a cold-start check, set `LIVE_MACHINES` to two already suspended machines in one region and run the live tests with `-t "first lookup"`. The test creates a room on one machine and immediately sends the first lookup through its sibling.
 
 For load testing, see [`bench/`](bench/README.md).
 
@@ -323,6 +332,10 @@ new WebSocket("wss://your-relay.fly.dev/Mu5h6Z");
 
 Room codes carry their home region. When `FLY_APP_NAME` is set and the region appears in [`src/protocol.rs`](src/protocol.rs), the top 5 bits of the code encode the region index, so any machine can fly-replay a `/<code>` or `/room/<code>` request to the home region. There, machines probe each other over internal DNS to find the one holding the room. Otherwise the full 35-bit space is random and region routing is skipped.
 
+Each machine admits 32 concurrent sibling searches. Local and pinned requests bypass this limit. A search ends as soon as a peer finds the room. A miss requires a 404 from every other started machine listed in the region by Fly DNS. A list containing only the current machine counts as a local lookup. This relies on DNS listing newly started peers promptly.
+
+An inconclusive search gets one retry after 100–200 ms within the original three-second deadline. If the deadline expires, the retry fails or all search slots are busy, the relay returns 503 before a WebSocket upgrade or HTTP lookup can report a missing room.
+
 Without `FLY_APP_NAME`, the server ignores routing hints and handles all requests locally, even when `INSTANCE_ID` and `REGION` are set. On Fly, a pin takes precedence over the room code. It may contain only ASCII letters, digits and hyphens, or the relay answers 400 instead of replaying.
 
-When a pin points to a retired machine and Fly falls back to the relay, HTTP requests receive a 302 redirect with `instance` removed. WebSocket upgrades proceed locally, so a client can receive "Room not found" on join. Fly can reject malformed machine IDs before fallback.
+Fly sets `fly-replay-src` on a replayed request. The receiving machine can still route it to a sibling. When [a replay fails](https://docs.fly.io/networking/dynamic-request-routing#the-fly-replay-failed-header), Fly returns the request with `fly-replay-failed` and forbids another replay. A pinned HTTP request that lands on the wrong machine receives a 302 redirect with `instance` removed. Other failed replays receive 503, including WebSocket handshakes before the upgrade. Fly can reject malformed machine IDs before fallback.
