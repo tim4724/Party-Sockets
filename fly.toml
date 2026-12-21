@@ -9,8 +9,10 @@ kill_timeout = 300
 # Fly's autostop ignores open WebSockets: with two machines running in a region
 # it disconnects one below soft_limit, which destroys its rooms. The relay exits
 # by itself instead, and the proxy starts it again on the next request.
+# Well above kill_timeout, so an empty sibling outlasts a drain during a deploy,
+# when the proxy cannot start machines.
 [env]
-  IDLE_EXIT_SECONDS = "300"
+  IDLE_EXIT_SECONDS = "900"
 
 [http_service]
   internal_port = 3000

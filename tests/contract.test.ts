@@ -511,3 +511,27 @@ test("an idle relay exits cleanly, but never while a room is open", async () => 
   await host.closed(4001, "room closed");
   expect(await relay.proc.exited).toBe(0);
 });
+
+test("a draining Fly machine hands new hosts to another machine", async () => {
+  const relay = await start({ FLY_APP_NAME: "contract-test" });
+  const { host, room } = await create(relay);
+  const upgrade = { connection: "Upgrade", upgrade: "websocket" };
+  relay.proc.kill("SIGINT");
+  // Signal delivery races the first request.
+  const deadline = Date.now() + 3000;
+  let replay;
+  do replay = await relay.get("/", upgrade).catch(() => null);
+  while (replay?.status !== 409 && Date.now() < deadline);
+  expect(replay?.status).toBe(409);
+  expect(replay?.headers.get("fly-replay")).toBe("elsewhere=true;timeout=5s;fallback=force_self");
+  const failed = { ...upgrade, "fly-replay-failed": "reason=no_candidate;elapsed_ms=42" };
+  expect((await relay.get("/", failed)).status).toBe(503);
+  // Either a room code or a pin alone still reaches a room that is open here.
+  for (const [i, path] of [`/${room}`, "/?instance=relay-1"].entries()) {
+    const guest = await relay.connect(path);
+    guest.send({ type: "join", clientId: `guest-${i}`, room });
+    expect(await guest.next()).toMatchObject({ type: "joined", room, index: i + 1 });
+  }
+  host.send({ type: "close_room" });
+  expect(await relay.proc.exited).toBe(0);
+});

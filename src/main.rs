@@ -208,6 +208,11 @@ async fn route(app: Rc<App>, mut req: Request<Incoming>) -> Response {
         }
     }
     if upgrade {
+        // Joins carry a room code or a pin, so treat any other socket as a new
+        // host. This machine no longer accepts new rooms.
+        if code.is_none() && pin.is_none() && !cfg.fly.is_empty() && app.relay.borrow().draining {
+            return fly::replay("elsewhere", "true");
+        }
         let Ok(res) = create_response_with_body(&req, Full::default) else {
             return reply(400, "Invalid upgrade");
         };

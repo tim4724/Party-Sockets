@@ -91,6 +91,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
+      # flyctl leases every machine until the deploy ends, so the proxy cannot
+      # start a stopped sibling to take new rooms while a machine drains.
+      - name: Start stopped machines
+        shell: bash
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          flyctl machine list --json |
+            jq -r '.[] | select(.state == "stopped" or .state == "suspended") | .id' |
+            xargs -r flyctl machine start --wait
       - name: Deploy ghcr image to Fly
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

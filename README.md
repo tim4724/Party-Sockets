@@ -50,11 +50,12 @@ ws.onmessage = (event) => {
 ### Guest
 
 ```js
-const ws = new WebSocket("wss://your-relay.example.com");
+const room = "Mu5h6Z";
+const ws = new WebSocket(`wss://your-relay.example.com/${room}`); // the path finds the room's machine
 const clientId = crypto.randomUUID(); // presenting the same one re-identifies your slot
 
 ws.onopen = () => {
-  ws.send(JSON.stringify({ type: "join", clientId, room: "Mu5h6Z" }));
+  ws.send(JSON.stringify({ type: "join", clientId, room }));
 };
 
 ws.onerror = (event) => console.error("websocket error", event);
@@ -344,3 +345,5 @@ An inconclusive search gets one retry after 100–200 ms within the original thr
 Without `FLY_APP_NAME`, the server ignores routing hints and handles all requests locally, even when `INSTANCE_ID` and `REGION` are set. On Fly, a pin takes precedence over the room code. It may contain only ASCII letters, digits and hyphens, or the relay answers 400 instead of replaying.
 
 Fly sets `fly-replay-src` on a replayed request. The receiving machine can still route it to a sibling. When [a replay fails](https://docs.fly.io/networking/dynamic-request-routing#the-fly-replay-failed-header), Fly returns the request with `fly-replay-failed` and forbids another replay. A pinned HTTP request that lands on the wrong machine receives a 302 redirect with `instance` removed. Other failed replays receive 503, including WebSocket handshakes before the upgrade. Fly can reject malformed machine IDs before fallback.
+
+A draining machine keeps its open rooms and replays new WebSockets that carry neither a room code nor a pin to another machine, so hosts can still create rooms during a deploy.
