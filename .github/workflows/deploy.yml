@@ -56,6 +56,6 @@ jobs:
           export KUBECONFIG=$PWD/kubeconfig
           IMAGE="${{ needs.build.outputs.image }}"
           echo "Deploying ${IMAGE}"
-          kubectl apply -f k8s/ws-dev.yaml
-          kubectl set image deployment/party-sockets-dev party-sockets-dev="${IMAGE}" -n party-sockets-dev
+          # Set the image before applying, or the placeholder starts a rollout of its own.
+          sed "s|ghcr.io/tim4724/party-sockets:placeholder|${IMAGE}|" k8s/ws-dev.yaml | kubectl apply -f -
           kubectl rollout status deployment/party-sockets-dev -n party-sockets-dev --timeout=600s
