@@ -181,11 +181,17 @@ async fn route(app: Rc<App>, mut req: Request<Incoming>) -> Response {
             && cfg.region_idx.is_some()
             && let Some(region) = protocol::region_of(&code)
         {
-            if region != cfg.region {
-                return fly::replay("region", region);
+            let remote = region != cfg.region;
+            if remote {
+                // Fly hands a replay to another region when the wanted one has no
+                // machine. Replaying again would loop until its proxy gives up.
+                let bounced = req.headers().contains_key("fly-replay-src");
+                if !bounced || fly::region_empty(&app, region).await != Ok(true) {
+                    return fly::replay("region", region);
+                }
             }
             let local = app.relay.borrow().rooms.contains_key(code.as_ref());
-            if !local {
+            if !remote && !local {
                 match fly::find(&app, &code).await {
                     Ok(Some(id)) => return fly::replay("instance", &id),
                     Ok(None) => (),

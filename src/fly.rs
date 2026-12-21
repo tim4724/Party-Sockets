@@ -41,26 +41,39 @@ pub fn replay(kind: &str, destination: &str) -> Response {
     res
 }
 
+/// Started machines as (id, region).
+fn machines(txt: &str) -> Result<Vec<(&str, &str)>, ()> {
+    txt.split(',')
+        .map(|row| {
+            let mut fields = row.split_whitespace();
+            let id = fields.next().filter(|s| valid_id(s)).ok_or(())?;
+            Ok((id, fields.next().ok_or(())?))
+        })
+        .collect()
+}
+
 fn siblings<'a>(txt: &'a str, region: &str, instance: &str) -> Result<Vec<&'a str>, ()> {
-    let mut peers = Vec::new();
-    let mut local = false;
-    for row in txt.split(',') {
-        let mut fields = row.split_whitespace();
-        let id = fields.next().filter(|s| valid_id(s)).ok_or(())?;
-        if fields.next().ok_or(())? == region {
-            if id == instance {
-                local = true;
-            } else {
-                peers.push(id);
-            }
-        }
-    }
+    let mut local = machines(txt)?;
+    local.retain(|&(_, r)| r == region);
     // A region missing entirely from DNS cannot confirm a miss. A roster
     // listing only us is normal when the other machine is suspended.
-    if !local && peers.is_empty() {
+    if local.is_empty() {
         return Err(());
     }
-    Ok(peers)
+    Ok(local
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|&id| id != instance)
+        .collect())
+}
+
+fn unlisted(txt: &str, region: &str, instance: &str) -> Result<bool, ()> {
+    let machines = machines(txt)?;
+    // A roster without us is not complete enough to rule a region out.
+    if !machines.iter().any(|&(id, _)| id == instance) {
+        return Err(());
+    }
+    Ok(machines.iter().all(|&(_, r)| r != region))
 }
 
 type Lookup = Result<Option<String>, ()>;
@@ -102,11 +115,19 @@ pub async fn find(app: &App, code: &str) -> Lookup {
     .map_err(|_| ())?
 }
 
-async fn discover(app: &App, code: &str) -> Lookup {
-    let cfg = &app.cfg;
+/// Whether no machine is started in `region`, so no room can be open there.
+pub async fn region_empty(app: &App, region: &str) -> Result<bool, ()> {
+    let _slot = app.searches.try_acquire().map_err(|_| ())?;
+    let txt = timeout(Duration::from_secs(3), roster(app))
+        .await
+        .map_err(|_| ())??;
+    unlisted(&txt, region, &app.cfg.instance)
+}
+
+async fn roster(app: &App) -> Result<String, ()> {
     let dns = app.dns.as_ref().ok_or(())?;
     let records = dns
-        .txt_lookup(format!("vms.{}.internal.", cfg.fly))
+        .txt_lookup(format!("vms.{}.internal.", app.cfg.fly))
         .await
         .map_err(|_| ())?;
     let mut txt = String::new();
@@ -121,6 +142,13 @@ async fn discover(app: &App, code: &str) -> Lookup {
             txt.push_str(std::str::from_utf8(bytes).map_err(|_| ())?);
         }
     }
+    Ok(txt)
+}
+
+async fn discover(app: &App, code: &str) -> Lookup {
+    let cfg = &app.cfg;
+    let dns = app.dns.as_ref().ok_or(())?;
+    let txt = roster(app).await?;
     let mut probes = FuturesUnordered::new();
     for id in siblings(&txt, &cfg.region, &cfg.instance)? {
         probes.push(async move {
@@ -152,6 +180,26 @@ async fn discover(app: &App, code: &str) -> Lookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::SinkExt;
+    use hickory_resolver::{
+        config::{NameServerConfig, ResolverConfig},
+        proto::{
+            op::Message,
+            rr::{
+                Record, RecordType,
+                rdata::{AAAA, TXT},
+            },
+        },
+    };
+    use http_body_util::BodyExt;
+    use std::{cell::Cell, rc::Rc};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, UdpSocket},
+        task::LocalSet,
+    };
+    use tokio_tungstenite::{client_async, tungstenite::client::IntoClientRequest};
+
     #[test]
     fn replay_only_accepts_a_single_destination() {
         for id in ["", "one;two", "two=3", "one two"] {
@@ -170,6 +218,15 @@ mod tests {
         assert_eq!(siblings("one fra,two iad", "fra", "one"), Ok(vec![]));
         for txt in ["", "two iad", "one fra,invalid"] {
             assert_eq!(siblings(txt, "fra", "one"), Err(()));
+        }
+    }
+
+    #[test]
+    fn only_a_complete_roster_rules_a_region_out() {
+        assert_eq!(unlisted("one fra,two iad", "ams", "one"), Ok(true));
+        assert_eq!(unlisted("one fra,two iad", "iad", "one"), Ok(false));
+        for txt in ["", "two iad", "one fra,invalid"] {
+            assert_eq!(unlisted(txt, "ams", "one"), Err(()));
         }
     }
 
@@ -223,27 +280,88 @@ mod tests {
         );
     }
 
-    // Exercise real DNS packets, split TXT records and IPv6 HTTP on loopback.
-    async fn lookup(peer: Peer) -> Lookup {
-        let delay = if matches!(peer, Peer::Slow) {
-            Duration::from_millis(1800)
-        } else {
-            Duration::ZERO
+    // Drive the real route. The roster has a machine in iad and none in ams.
+    #[tokio::test]
+    async fn bounced_replay_misses_only_if_the_home_region_is_empty() {
+        const AMS: &str = "111111";
+        const IAD: &str = "E64fHZ";
+        const SOURCE: &str = "instance=two;region=iad";
+
+        async fn connect(app: &Rc<App>) -> TcpStream {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(tcp.local_addr().unwrap());
+            let (client, server) = tokio::join!(client, tcp.accept());
+            crate::serve_http(app.clone(), server.unwrap().0);
+            client.unwrap()
+        }
+
+        let (udp, app) = fixture(0).await;
+        let app = Rc::new(app);
+        let queries = Cell::new(0);
+        let nameserver = async {
+            let mut buf = [0; 1024];
+            loop {
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                queries.set(queries.get() + 1);
+                let mut reply = Message::from_vec(&buf[..n]).unwrap().into_response();
+                let name = reply.queries[0].name.clone();
+                let roster = TXT::try_new([b"one fra,two iad".as_slice()].into_iter()).unwrap();
+                reply.add_answer(Record::from_rdata(name, 30, RData::TXT(roster)));
+                udp.send_to(&reply.to_vec().unwrap(), from).await.unwrap();
+            }
         };
-        use hickory_resolver::{
-            config::{NameServerConfig, ResolverConfig},
-            proto::{
-                op::Message,
-                rr::{
-                    RData, Record, RecordType,
-                    rdata::{AAAA, TXT},
-                },
-            },
+        let traffic = async {
+            for (code, bounced, status, replay, lookups) in [
+                (AMS, false, 409, Some("region=ams"), 0),
+                (IAD, true, 409, Some("region=iad"), 1),
+                (AMS, true, 404, None, 1),
+            ] {
+                queries.set(0);
+                let (mut client, conn) = http1::handshake(TokioIo::new(connect(&app).await))
+                    .await
+                    .unwrap();
+                tokio::task::spawn_local(conn);
+                let mut req = Request::get(format!("/room/{code}")).header("host", "relay");
+                if bounced {
+                    req = req.header("fly-replay-src", SOURCE);
+                }
+                let req = req.body(Empty::<Bytes>::new()).unwrap();
+                let res = client.send_request(req).await.unwrap();
+                assert_eq!(res.status(), status, "{code} {bounced}");
+                let header = res.headers().get("fly-replay").map(|h| h.to_str().unwrap());
+                assert_eq!(header.and_then(|h| h.split(';').next()), replay);
+                assert_eq!(queries.get(), lookups, "{code} {bounced}");
+                if status == 404 {
+                    let body = res.into_body().collect().await.unwrap().to_bytes();
+                    assert_eq!(body, r#"{"error":"Room not found"}"#);
+                }
+            }
+
+            let mut req = format!("ws://relay/{AMS}").into_client_request().unwrap();
+            req.headers_mut()
+                .insert("fly-replay-src", SOURCE.parse().unwrap());
+            let (mut ws, _) = client_async(req, connect(&app).await).await.unwrap();
+            let join = format!(r#"{{"type":"join","clientId":"guest","room":"{AMS}"}}"#);
+            ws.send(join.into()).await.unwrap();
+            let reply = ws.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(reply.to_text().unwrap()).unwrap(),
+                serde_json::json!({"type": "error", "message": "Room not found"})
+            );
         };
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::{TcpListener, UdpSocket},
-        };
+        LocalSet::new()
+            .run_until(async {
+                tokio::select! {
+                    _ = nameserver => unreachable!(),
+                    _ = traffic => (),
+                    _ = sleep(Duration::from_secs(5)) => panic!("bounced replay timed out"),
+                }
+            })
+            .await;
+    }
+
+    // Machine "one" in fra, resolving names through the returned socket.
+    async fn fixture(port: u16) -> (UdpSocket, App) {
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = udp.local_addr().unwrap();
         let mut ns = NameServerConfig::udp(addr.ip());
@@ -253,10 +371,9 @@ mod tests {
             TokioRuntimeProvider::default(),
         ))
         .unwrap();
-        let tcp = TcpListener::bind("[::1]:0").await.unwrap();
         let app = App {
             cfg: crate::Config {
-                port: tcp.local_addr().unwrap().port(),
+                port,
                 region: "fra".into(),
                 instance: "one".into(),
                 region_idx: Some(6),
@@ -268,6 +385,18 @@ mod tests {
             dns: Some(dns),
             searches: tokio::sync::Semaphore::new(1),
         };
+        (udp, app)
+    }
+
+    // Exercise real DNS packets, split TXT records and IPv6 HTTP on loopback.
+    async fn lookup(peer: Peer) -> Lookup {
+        let delay = if matches!(peer, Peer::Slow) {
+            Duration::from_millis(1800)
+        } else {
+            Duration::ZERO
+        };
+        let tcp = TcpListener::bind("[::1]:0").await.unwrap();
+        let (udp, app) = fixture(tcp.local_addr().unwrap().port()).await;
         if matches!(peer, Peer::Busy) {
             let _slot = app.searches.try_acquire().unwrap();
             return find(&app, "ABCDEF").await;

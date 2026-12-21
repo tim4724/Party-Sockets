@@ -168,6 +168,13 @@ describe.skipIf(!LIVE)("live", () => {
     expect((await res.json()).clients).toBe(1);
   }, 30000);
 
+  // Fly delivers a replay for a region without machines to another region.
+  test.skipIf(single || byRegion.has("ewr"))("a code from a region without machines is a missing room", async () => {
+    const res = await fetch(`${LIVE}/room/AG7kr5`); // ewr
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "Room not found" });
+  }, 30000);
+
   test.skipIf(single)("/room/<code> works without ?instance=", async () => {
     // Mint a room on a specific machine, then GET /room/<code> from the
     // anycast endpoint. The receiving machine should decode the region and
