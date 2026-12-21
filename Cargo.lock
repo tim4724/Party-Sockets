@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "party-sockets"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "bytes",
  "futures-util",
