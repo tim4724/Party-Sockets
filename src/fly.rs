@@ -175,8 +175,13 @@ async fn ask(app: &App, code: &str, id: &str, ip: Option<Ipv6Addr>) -> Lookup {
     let port = app.cfg.port;
     // DNS lists a machine for some seconds after it stops, and a stopped machine
     // never answers. A running one accepts within milliseconds, even when busy.
-    let connect = TcpStream::connect((ip, port));
-    let Ok(stream) = timeout(Duration::from_millis(500), connect).await else {
+    // TCP resends a lost SYN only after a second, so try a new connection first.
+    let connect = || timeout(Duration::from_millis(250), TcpStream::connect((ip, port)));
+    let mut stream = connect().await;
+    if stream.is_err() {
+        stream = connect().await;
+    }
+    let Ok(stream) = stream else {
         return Ok(None);
     };
     let host = format!("{id}.vm.{}.internal:{port}", app.cfg.fly);
@@ -382,6 +387,27 @@ mod tests {
         let search = ask(&app, "ABCDEF", "two", Some(Ipv6Addr::LOCALHOST));
         let found = timeout(Duration::from_secs(2), search).await;
         assert_eq!(found, Ok(Ok(None)));
+
+        // Dropping only the first attempt must not hide the room.
+        let search = ask(&app, "ABCDEF", "two", Some(Ipv6Addr::LOCALHOST));
+        let sibling = async {
+            sleep(Duration::from_millis(100)).await;
+            loop {
+                let (mut stream, _) = tcp.accept().await.unwrap();
+                let mut head = [0; 1024];
+                if matches!(
+                    timeout(Duration::from_millis(20), stream.read(&mut head)).await,
+                    Ok(Ok(1..))
+                ) {
+                    let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    stream.write_all(reply).await.unwrap();
+                    return stream;
+                }
+            }
+        };
+        let both = async { tokio::join!(search, sibling).0 };
+        let found = timeout(Duration::from_secs(2), both).await;
+        assert_eq!(found, Ok(Ok(Some("two".into()))));
     }
 
     // Drive the real route. The roster has a machine in iad and none in ams.
