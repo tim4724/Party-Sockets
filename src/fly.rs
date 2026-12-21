@@ -1,6 +1,6 @@
 use crate::{App, Response, reply};
 use bytes::Bytes;
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
 use hickory_resolver::{
     ResolverBuilder, TokioResolver,
     net::{NetError, runtime::TokioRuntimeProvider},
@@ -9,7 +9,7 @@ use hickory_resolver::{
 use http_body_util::Empty;
 use hyper::{Request, StatusCode, client::conn::http1};
 use hyper_util::rt::TokioIo;
-use std::time::Duration;
+use std::{net::Ipv6Addr, time::Duration};
 use tokio::{
     net::TcpStream,
     time::{sleep, timeout},
@@ -77,6 +77,9 @@ fn unlisted(txt: &str, region: &str, instance: &str) -> Result<bool, ()> {
 }
 
 type Lookup = Result<Option<String>, ()>;
+/// Started machines in this region as (id, private address). An address that
+/// did not resolve must not keep the search from asking the others.
+pub type Siblings = Vec<(String, Option<Ipv6Addr>)>;
 
 async fn probe(stream: TcpStream, host: &str, code: &str, id: &str) -> Lookup {
     let (mut client, conn) = http1::handshake(TokioIo::new(stream))
@@ -145,26 +148,53 @@ async fn roster(app: &App) -> Result<String, ()> {
     Ok(txt)
 }
 
-async fn discover(app: &App, code: &str) -> Lookup {
-    let cfg = &app.cfg;
+pub async fn load_siblings(app: &App) -> Result<Siblings, ()> {
     let dns = app.dns.as_ref().ok_or(())?;
     let txt = roster(app).await?;
-    let mut probes = FuturesUnordered::new();
-    for id in siblings(&txt, &cfg.region, &cfg.instance)? {
-        probes.push(async move {
-            let name = format!("{id}.vm.{}.internal", cfg.fly);
-            let ips = dns.ipv6_lookup(format!("{name}.")).await.map_err(|_| ())?;
-            for answer in ips.answers() {
-                let RData::AAAA(ip) = &answer.data else {
-                    continue;
-                };
-                if let Ok(stream) = TcpStream::connect((ip.0, cfg.port)).await {
-                    return probe(stream, &format!("{name}:{}", cfg.port), code, id).await;
-                }
-            }
-            Err(())
+    let ids = siblings(&txt, &app.cfg.region, &app.cfg.instance)?;
+    let found: Siblings = join_all(ids.into_iter().map(|id| async move {
+        let name = format!("{id}.vm.{}.internal.", app.cfg.fly);
+        let ips = dns.ipv6_lookup(name).await.ok();
+        let ip = ips.and_then(|ips| {
+            ips.answers().iter().find_map(|answer| match &answer.data {
+                RData::AAAA(ip) => Some(ip.0),
+                _ => None,
+            })
         });
+        (id.to_owned(), ip)
+    }))
+    .await;
+    if found.iter().all(|(_, ip)| ip.is_some()) {
+        *app.siblings.borrow_mut() = Some(found.clone());
     }
+    Ok(found)
+}
+
+async fn ask(app: &App, code: &str, id: &str, ip: Option<Ipv6Addr>) -> Lookup {
+    let ip = ip.ok_or(())?;
+    let port = app.cfg.port;
+    // DNS lists a machine for some seconds after it stops, and a stopped machine
+    // never answers. A running one accepts within milliseconds, even when busy.
+    let connect = TcpStream::connect((ip, port));
+    let Ok(stream) = timeout(Duration::from_millis(500), connect).await else {
+        return Ok(None);
+    };
+    let host = format!("{id}.vm.{}.internal:{port}", app.cfg.fly);
+    probe(stream.map_err(|_| ())?, &host, code, id).await
+}
+
+async fn discover(app: &App, code: &str) -> Lookup {
+    // Fly DNS can stall on one host while the private network still works.
+    // Two queries at the 1 s each seen in production must fit, or the saved
+    // list would never update there.
+    let siblings = match timeout(Duration::from_millis(2250), load_siblings(app)).await {
+        Ok(result) => result?,
+        Err(_) => app.siblings.borrow().clone().ok_or(())?,
+    };
+    let mut probes = siblings
+        .iter()
+        .map(|(id, ip)| ask(app, code, id, *ip))
+        .collect::<FuturesUnordered<_>>();
     // Dropping the remaining futures cancels their pending TCP connections.
     let mut outcome = Ok(None);
     while let Some(result) = probes.next().await {
@@ -280,6 +310,80 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn silent_dns_falls_back_to_the_saved_siblings() {
+        let tcp = TcpListener::bind("[::1]:0").await.unwrap();
+        let (_udp, app) = fixture(tcp.local_addr().unwrap().port()).await;
+        assert_eq!(find(&app, "ABCDEF").await, Err(()));
+        *app.siblings.borrow_mut() = Some(vec![]);
+        assert_eq!(find(&app, "ABCDEF").await, Ok(None));
+
+        *app.siblings.borrow_mut() = Some(vec![
+            ("two".into(), Some(Ipv6Addr::LOCALHOST)),
+            ("unresolved".into(), None),
+        ]);
+        let sibling = async {
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            stream.write_all(reply).await.unwrap();
+        };
+        let (found, _) = tokio::join!(find(&app, "ABCDEF"), sibling);
+        assert_eq!(found, Ok(Some("two".into())));
+    }
+
+    #[tokio::test]
+    async fn unresolved_sibling_neither_hides_the_others_nor_is_saved() {
+        let (udp, app) = fixture(0).await;
+        let nameserver = async {
+            let mut buf = [0; 1024];
+            loop {
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                let mut reply = Message::from_vec(&buf[..n]).unwrap().into_response();
+                let name = reply.queries[0].name.clone();
+                let data = match name.to_string().to_lowercase().as_str() {
+                    "vms.test.internal." => {
+                        let roster = b"one fra,two fra,three fra".as_slice();
+                        Some(RData::TXT(TXT::try_new([roster].into_iter()).unwrap()))
+                    }
+                    "two.vm.test.internal." => Some(RData::AAAA(AAAA(Ipv6Addr::LOCALHOST))),
+                    _ => None,
+                };
+                if let Some(data) = data {
+                    reply.add_answer(Record::from_rdata(name, 30, data));
+                }
+                udp.send_to(&reply.to_vec().unwrap(), from).await.unwrap();
+            }
+        };
+        let found = tokio::select! {
+            _ = nameserver => unreachable!(),
+            found = load_siblings(&app) => found,
+        };
+        let two = ("two".into(), Some(Ipv6Addr::LOCALHOST));
+        assert_eq!(found, Ok(vec![two, ("three".into(), None)]));
+        assert_eq!(*app.siblings.borrow(), None);
+    }
+
+    #[tokio::test]
+    async fn sibling_that_never_accepts_has_no_room() {
+        // A full backlog drops new connections, like a stopped machine.
+        let socket = tokio::net::TcpSocket::new_v6().unwrap();
+        socket.bind("[::1]:0".parse().unwrap()).unwrap();
+        let tcp = socket.listen(1).unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(stream) = timeout(Duration::from_millis(100), TcpStream::connect(addr)).await {
+            queued.push(stream.unwrap());
+        }
+        let (_udp, app) = fixture(addr.port()).await;
+        let search = ask(&app, "ABCDEF", "two", Some(Ipv6Addr::LOCALHOST));
+        let found = timeout(Duration::from_secs(2), search).await;
+        assert_eq!(found, Ok(Ok(None)));
+    }
+
     // Drive the real route. The roster has a machine in iad and none in ams.
     #[tokio::test]
     async fn bounced_replay_misses_only_if_the_home_region_is_empty() {
@@ -383,6 +487,7 @@ mod tests {
             },
             relay: Default::default(),
             dns: Some(dns),
+            siblings: Default::default(),
             searches: tokio::sync::Semaphore::new(1),
         };
         (udp, app)

@@ -78,6 +78,7 @@ struct App {
     cfg: Config,
     relay: RefCell<Relay>,
     dns: Option<TokioResolver>,
+    siblings: RefCell<Option<fly::Siblings>>,
     searches: Semaphore,
 }
 
@@ -295,8 +296,12 @@ async fn run() -> std::io::Result<()> {
         cfg,
         relay: RefCell::default(),
         dns,
+        siblings: RefCell::default(),
         searches: Semaphore::new(32),
     });
+    // Save the siblings now, in case DNS stalls before the first search.
+    let startup = app.clone();
+    spawn_local(async move { fly::load_siblings(&startup).await });
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut last_room = Instant::now();

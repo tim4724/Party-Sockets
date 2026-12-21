@@ -3,6 +3,9 @@ import { cleanup, start } from "./relay";
 
 afterEach(cleanup);
 
+// An overlong DNS label fails locally without relying on network access.
+const flyApp = "x".repeat(64);
+
 const version = (await Bun.file(`${import.meta.dir}/../Cargo.toml`).text()).match(/^version = "(.+)"$/m)![1];
 
 type Relay = Awaited<ReturnType<typeof start>>;
@@ -393,9 +396,8 @@ test("Prometheus live gauges fall on close while per-origin counters persist", a
 });
 
 test("Fly keeps every historical region index stable", async () => {
-  // Fixed room codes with the low 30 bits zero. Check all entries remotely
-  // to avoid triggering real DNS resolution for a missing local room.
-  const relay = await start({ FLY_APP_NAME: "contract-test" });
+  // Fixed room codes with the low 30 bits zero.
+  const relay = await start({ FLY_APP_NAME: flyApp });
   // The next test checks fra (index 6) on a locally created room.
   for (const [code, region] of [
     ["111111", "ams"], ["2dtD35", "arn"], ["4GmR59", "bom"], ["5ued7D", "cdg"],
@@ -410,8 +412,7 @@ test("Fly keeps every historical region index stable", async () => {
 });
 
 test("inconclusive discovery returns 503 before lookup or WebSocket join", async () => {
-  // An overlong DNS label fails locally without relying on network access.
-  const relay = await start({ FLY_APP_NAME: "x".repeat(64) });
+  const relay = await start({ FLY_APP_NAME: flyApp });
   const code = "ApJFDR"; // fra, region index 6, body 0
   const lookup = await relay.get(`/room/${code}`);
   expect(lookup.status).toBe(503);
@@ -431,7 +432,7 @@ test("inconclusive discovery returns 503 before lookup or WebSocket join", async
 });
 
 test("Fly routes room codes and pins without replay loops", async () => {
-  const relay = await start({ FLY_APP_NAME: "contract-test", DASHBOARD_URL: "https://dashboard.example/" });
+  const relay = await start({ FLY_APP_NAME: flyApp, DASHBOARD_URL: "https://dashboard.example/" });
   const { room } = await create(relay);
   // Fixed protocol vectors independent of the relay's region table.
   const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -514,7 +515,7 @@ test("an idle relay exits cleanly, but never while a room is open", async () => 
 });
 
 test("a draining Fly machine hands new hosts to another machine", async () => {
-  const relay = await start({ FLY_APP_NAME: "contract-test" });
+  const relay = await start({ FLY_APP_NAME: flyApp });
   const { host, room } = await create(relay);
   const upgrade = { connection: "Upgrade", upgrade: "websocket" };
   relay.proc.kill("SIGINT");

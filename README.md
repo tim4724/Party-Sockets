@@ -338,7 +338,9 @@ new WebSocket("wss://your-relay.fly.dev/Mu5h6Z");
 
 Room codes carry their home region. When `FLY_APP_NAME` is set and the region appears in [`src/protocol.rs`](src/protocol.rs), the top 5 bits of the code encode the region index, so any machine can fly-replay a `/<code>` or `/room/<code>` request to the home region. There, machines probe each other over internal DNS to find the one holding the room. Otherwise the full 35-bit space is random and region routing is skipped.
 
-Each machine admits 32 concurrent sibling searches. Local and pinned requests bypass this limit. A search ends as soon as a peer finds the room. A miss requires a 404 from every other started machine listed in the region by Fly DNS. A list containing only the current machine counts as a local lookup. This relies on DNS listing newly started peers promptly.
+Each machine admits 32 concurrent sibling searches. Local and pinned requests bypass this limit. A search ends as soon as a peer finds the room. A miss requires every other machine that Fly DNS lists in the region to answer 404 or not accept a connection within 500 ms. DNS keeps listing a machine for some seconds after it stops. A list containing only the current machine counts as a local lookup. This relies on DNS listing newly started peers promptly.
+
+Fly DNS can stall on a single host while the private network still works. If it takes longer than 2.25 seconds, the search uses the siblings from the last successful query, the first of which runs at startup. During such a stall, a room on a sibling that started since then is reported as missing.
 
 An inconclusive search gets one retry after 100–200 ms within the original three-second deadline. If the deadline expires, the retry fails or all search slots are busy, the relay returns 503 before a WebSocket upgrade or HTTP lookup can report a missing room.
 
