@@ -1,0 +1,5 @@
+# Keep in step with the Rust image in the Dockerfile. Renovate updates both together.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
