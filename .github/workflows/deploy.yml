@@ -1,29 +1,90 @@
-name: Deploy
+name: CI
 
-# Deploy credentials live in environments, not repo secrets, so a workflow
-# pushed on any other branch can't read them: `production` (FLY_API_TOKEN)
-# admits only release tags, `ws-dev` (KUBECONFIG_B64) only main.
 on:
+  pull_request:
+    branches: [main]
   push:
-    tags:
-      - "[0-9]*"
-    branches:
-      - main
+    branches: [main]
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
+    # GitHub applies path filters to branch pushes only, never to tags.
+    paths-ignore:
+      - "**/README.md"
+      - ops/grafana-dashboard.json
+
+permissions:
+  contents: read
 
 jobs:
   test:
-    uses: ./.github/workflows/test.yml
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check release version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
+          if [[ "$GITHUB_REF_NAME" != "$version" ]]; then
+            echo "::error::Release tag $GITHUB_REF_NAME must match Cargo.toml version $version"
+            exit 1
+          fi
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked
+      - run: bun test ./tests
+
+      - name: Smoke-test the Docker image
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          docker build --tag party-sockets:smoke .
+          id=$(docker run --detach --publish 127.0.0.1::3000 party-sockets:smoke)
+          trap 'docker logs "$id"; docker rm -f "$id" >/dev/null' EXIT
+          url="http://$(docker port "$id" 3000/tcp)/health"
+          curl -fsS --retry 5 --retry-delay 1 --retry-all-errors --max-time 3 "$url" | jq -e '.status == "ok"'
 
   build:
     needs: test
-    uses: ./.github/workflows/docker-publish.yml
+    if: github.event_name == 'push' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
+    outputs:
+      image: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,enable=${{ github.ref_type == 'branch' }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
+  # Environment rules restrict production credentials to release tags and ws-dev to main.
   deploy-fly:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.ref_type == 'tag'
     environment: production
     runs-on: ubuntu-latest
     timeout-minutes: 90

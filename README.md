@@ -308,7 +308,11 @@ For load testing, see [`bench/`](bench/README.md).
 
 ## Deployment
 
-[CI](.github/workflows/deploy.yml) deploys `main` to a [Kubernetes preview](k8s/ws-dev.yaml) at `wss://ws-dev.paperballoon.games` and numeric release tags to Fly, one Machine at a time. Keep the version in `Cargo.toml` and `Cargo.lock` in sync with the tag, since `/metrics` reports it.
+[CI](.github/workflows/deploy.yml) runs the Rust checks and Bun contract tests before publishing an image.
+
+- Pull requests to `main` run those checks once per revision, then build the Docker image locally and check `/health`. Branch pushes outside `main` do not start a separate run.
+- Pushes to `main` publish a SHA-tagged image and deploy it to the [Kubernetes preview](k8s/ws-dev.yaml) at `wss://ws-dev.paperballoon.games`. CI skips pushes that only change `README.md` files or [the Grafana dashboard](ops/grafana-dashboard.json).
+- Tags such as `3.0.1` publish a release image and deploy it to Fly, one Machine at a time. The `X.Y.Z` tag must match the package version in `Cargo.toml`. Keep `Cargo.lock` in sync for the locked build. The relay reports this version in `/metrics`.
 
 On [Fly.io](https://fly.io) the platform-injected env vars unlock cross-instance and cross-region routing. None are required outside Fly.
 
