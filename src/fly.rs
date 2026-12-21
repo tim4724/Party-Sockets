@@ -41,26 +41,39 @@ pub fn replay(kind: &str, destination: &str) -> Response {
     res
 }
 
+/// Started machines as (id, region).
+fn machines(txt: &str) -> Result<Vec<(&str, &str)>, ()> {
+    txt.split(',')
+        .map(|row| {
+            let mut fields = row.split_whitespace();
+            let id = fields.next().filter(|s| valid_id(s)).ok_or(())?;
+            Ok((id, fields.next().ok_or(())?))
+        })
+        .collect()
+}
+
 fn siblings<'a>(txt: &'a str, region: &str, instance: &str) -> Result<Vec<&'a str>, ()> {
-    let mut peers = Vec::new();
-    let mut local = false;
-    for row in txt.split(',') {
-        let mut fields = row.split_whitespace();
-        let id = fields.next().filter(|s| valid_id(s)).ok_or(())?;
-        if fields.next().ok_or(())? == region {
-            if id == instance {
-                local = true;
-            } else {
-                peers.push(id);
-            }
-        }
-    }
+    let mut local = machines(txt)?;
+    local.retain(|&(_, r)| r == region);
     // A region missing entirely from DNS cannot confirm a miss. A roster
     // listing only us is normal when the other machine is suspended.
-    if !local && peers.is_empty() {
+    if local.is_empty() {
         return Err(());
     }
-    Ok(peers)
+    Ok(local
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|&id| id != instance)
+        .collect())
+}
+
+fn unlisted(txt: &str, region: &str, instance: &str) -> Result<bool, ()> {
+    let machines = machines(txt)?;
+    // A roster without us is not complete enough to rule a region out.
+    if !machines.iter().any(|&(id, _)| id == instance) {
+        return Err(());
+    }
+    Ok(machines.iter().all(|&(_, r)| r != region))
 }
 
 type Lookup = Result<Option<String>, ()>;
@@ -102,11 +115,19 @@ pub async fn find(app: &App, code: &str) -> Lookup {
     .map_err(|_| ())?
 }
 
-async fn discover(app: &App, code: &str) -> Lookup {
-    let cfg = &app.cfg;
+/// Whether no machine is started in `region`, so no room can be open there.
+pub async fn region_empty(app: &App, region: &str) -> Result<bool, ()> {
+    let _slot = app.searches.try_acquire().map_err(|_| ())?;
+    let txt = timeout(Duration::from_secs(3), roster(app))
+        .await
+        .map_err(|_| ())??;
+    unlisted(&txt, region, &app.cfg.instance)
+}
+
+async fn roster(app: &App) -> Result<String, ()> {
     let dns = app.dns.as_ref().ok_or(())?;
     let records = dns
-        .txt_lookup(format!("vms.{}.internal.", cfg.fly))
+        .txt_lookup(format!("vms.{}.internal.", app.cfg.fly))
         .await
         .map_err(|_| ())?;
     let mut txt = String::new();
@@ -121,6 +142,13 @@ async fn discover(app: &App, code: &str) -> Lookup {
             txt.push_str(std::str::from_utf8(bytes).map_err(|_| ())?);
         }
     }
+    Ok(txt)
+}
+
+async fn discover(app: &App, code: &str) -> Lookup {
+    let cfg = &app.cfg;
+    let dns = app.dns.as_ref().ok_or(())?;
+    let txt = roster(app).await?;
     let mut probes = FuturesUnordered::new();
     for id in siblings(&txt, &cfg.region, &cfg.instance)? {
         probes.push(async move {
@@ -170,6 +198,15 @@ mod tests {
         assert_eq!(siblings("one fra,two iad", "fra", "one"), Ok(vec![]));
         for txt in ["", "two iad", "one fra,invalid"] {
             assert_eq!(siblings(txt, "fra", "one"), Err(()));
+        }
+    }
+
+    #[test]
+    fn only_a_complete_roster_rules_a_region_out() {
+        assert_eq!(unlisted("one fra,two iad", "ams", "one"), Ok(true));
+        assert_eq!(unlisted("one fra,two iad", "iad", "one"), Ok(false));
+        for txt in ["", "two iad", "one fra,invalid"] {
+            assert_eq!(unlisted(txt, "ams", "one"), Err(()));
         }
     }
 

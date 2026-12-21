@@ -420,6 +420,9 @@ test("inconclusive discovery returns 503 before lookup or WebSocket join", async
   const join = await relay.get(`/${code}`, { connection: "Upgrade", upgrade: "websocket" });
   expect(join.status).toBe(503);
   expect((await relay.get(`/room/${code}?instance=relay-1`)).status).toBe(404);
+  // A bounced replay keeps trying the home region (iad) unless DNS rules it out.
+  const bounced = await relay.get("/room/E64fHZ", { "fly-replay-src": "instance=other;region=lhr" });
+  expect(bounced.headers.get("fly-replay")).toBe("region=iad;timeout=5s;fallback=force_self");
   const { room } = await create(relay, 2, "https://play.example/{room}?pbp=web#{instance}");
   const info = await relay.get(`/room/${room}`);
   expect((await info.json()).url).toBe(`https://play.example/${room}?pbp=web#relay-1`);
@@ -445,8 +448,6 @@ test("Fly routes room codes and pins without replay loops", async () => {
   expect(pin.headers.get("fly-replay")).toBe("instance=other;timeout=5s;fallback=force_self");
   const source = { "fly-replay-src": "instance=other;region=lhr" };
   expect((await relay.get(`/room/${room}`, source)).status).toBe(200);
-  expect((await relay.get(`/room/${remote}`, source)).headers.get("fly-replay"))
-    .toBe("region=iad;timeout=5s;fallback=force_self");
   const fallback = { "fly-replay-failed": "instance=other;reason=no_candidate;elapsed_ms=42" };
   const clean = await relay.get("/health?instance=other&keep=yes", fallback);
   expect(clean.status).toBe(302);
