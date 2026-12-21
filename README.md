@@ -279,6 +279,7 @@ docker run --rm -p 3000:3000 party-sockets
 | `INSTANCE_ID` | empty | Machine identifier echoed in the `created` message and `X-Instance-Id` response header |
 | `REGION` | empty | Region label echoed in `created` and `/metrics` |
 | `DASHBOARD_URL` | none | Where `GET /` redirects. Unset → plaintext `rooms` / `clients` snapshot |
+| `IDLE_EXIT_SECONDS` | none | Exit cleanly after this long without a room. Set it only where something starts the relay again on demand |
 
 ## Dashboard
 
@@ -302,7 +303,7 @@ LIVE_URL=https://your-relay.example.com bun test ./tests/live.test.ts
 
 The [live tests](tests/live.test.ts) verify routing between deployed Fly machines. They list the machines with the `fly` CLI, which needs auth. Pass `LIVE_MACHINES=id1:region1,id2:region2` to override. Multi-machine tests skip on single-machine deployments. The stale-instance test uses a retired machine ID for the default Fly app, `party-sockets`. For another app, set `FLY_APP_NAME`. The stale-instance test then skips unless `LIVE_STALE_INSTANCE` names a retired machine of that app.
 
-For a cold-start check, set `LIVE_MACHINES` to two already suspended machines in one region and run the live tests with `-t "first lookup"`. The test creates a room on one machine and immediately sends the first lookup through its sibling.
+For a cold-start check, set `LIVE_MACHINES` to two already stopped machines in one region and run the live tests with `-t "first lookup"`. The test creates a room on one machine and immediately sends the first lookup through its sibling.
 
 For load testing, see [`bench/`](bench/README.md).
 

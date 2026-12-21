@@ -30,6 +30,7 @@ struct Config {
     fly: String,
     region_idx: Option<u64>,
     dashboard: String,
+    idle_exit: Option<Duration>,
 }
 
 impl Config {
@@ -66,6 +67,9 @@ impl Config {
             fly,
             region_idx,
             dashboard,
+            idle_exit: env::var("IDLE_EXIT_SECONDS")
+                .ok()
+                .map(|s| Duration::from_secs(s.parse().expect("Invalid IDLE_EXIT_SECONDS"))),
         }
     }
 }
@@ -284,6 +288,7 @@ async fn run() -> std::io::Result<()> {
     });
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut last_room = Instant::now();
     let mut tick = interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -292,8 +297,12 @@ async fn run() -> std::io::Result<()> {
             _ = interrupt.recv() => app.relay.borrow_mut().draining = true,
             _ = tick.tick() => {
                 let mut relay = app.relay.borrow_mut();
+                if !relay.rooms.is_empty() {
+                    last_room = Instant::now();
+                }
+                let idle = app.cfg.idle_exit.is_some_and(|t| last_room.elapsed() >= t);
                 // Let pending terminal WebSocket frames reach their sockets.
-                if relay.draining && relay.rooms.is_empty() && relay.queued.drained() {
+                if (relay.draining || idle) && relay.rooms.is_empty() && relay.queued.drained() {
                     return Ok(());
                 }
                 relay.expire(Instant::now());

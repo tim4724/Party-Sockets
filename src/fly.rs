@@ -262,6 +262,7 @@ mod tests {
                 region_idx: Some(6),
                 fly: "test".into(),
                 dashboard: String::new(),
+                idle_exit: None,
             },
             relay: Default::default(),
             dns: Some(dns),

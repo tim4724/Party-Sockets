@@ -56,7 +56,7 @@ async function create(instance?: string, maxClients = 2) {
 }
 
 describe.skipIf(!LIVE)("live", () => {
-  // Run before other tests wake machines. Set LIVE_MACHINES to a suspended
+  // Run before other tests wake machines. Set LIVE_MACHINES to a stopped
   // pair for a cold-start check. Never stop machines hosting real games.
   const owner = machines.find(m => m.region && machines.some(p => p.region === m.region && p.id !== m.id));
   test.skipIf(!owner)("first lookup through a same-region sibling reaches the owner", async () => {
