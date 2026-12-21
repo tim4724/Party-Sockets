@@ -85,13 +85,31 @@ test("room lookup, controller URL, live counts and final disconnect", async () =
   expect(await remaining.json()).toMatchObject({ clients: 1 });
   host.ws.close();
   // Closing a socket and querying over HTTP are independent connections.
-  let response = await relay.get(`/room/${room}`);
-  for (let i = 0; i < 50 && response.status === 200; i++) {
+  let clients = 1;
+  for (let i = 0; i < 50 && clients > 0; i++) {
     await Bun.sleep(10);
-    response = await relay.get(`/room/${room}`);
+    ({ clients } = await (await relay.get(`/room/${room}`)).json());
   }
+  expect(clients).toBe(0);
+  const back = await join("host", 0, []);
+  back.send({ type: "close_room" });
+  await back.closed(4001, "room closed");
+  const response = await relay.get(`/room/${room}`);
   expect(response.status).toBe(404);
   expect(await response.json()).toEqual({ error: "Room not found" });
+});
+
+test("a full room keeps the seat of a disconnected host", async () => {
+  const relay = await start();
+  const { host, room, join } = await create(relay, 2);
+  const guest = await join("guest", 1, [0]);
+  host.ws.close();
+  await guest.receive({ type: "peer_left", index: 0 });
+  const newcomer = await relay.connect();
+  newcomer.send({ type: "join", clientId: "newcomer", room });
+  await newcomer.error("Room is full");
+  await join("host", 0, [1]);
+  await guest.receive({ type: "peer_joined", index: 0 });
 });
 
 test("malformed requests return errors and leave the socket usable", async () => {
@@ -491,7 +509,8 @@ test("SIGTERM rejects new games, supports active rooms and exits cleanly when em
       expect(reply).toEqual({ type: "error", message: "Server draining" });
       break;
     }
-    probe.ws.close();
+    probe.send({ type: "close_room" });
+    await probe.closed(4001, "room closed");
     await Bun.sleep(10);
   }
   const guest = await join("guest", 1, [0]);

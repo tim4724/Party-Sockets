@@ -8,7 +8,11 @@ let child: Bun.Subprocess | undefined;
 // Each test file registers this itself: hooks are scoped to the file, but
 // this module is evaluated once per run.
 export async function cleanup() {
-  for (const ws of sockets) ws.close();
+  for (const ws of sockets) {
+    // Do not leave empty rooms behind on a deployed relay.
+    if (ws.readyState === WebSocket.OPEN) ws.send('{"type":"close_room"}');
+    ws.close();
+  }
   sockets.clear();
   if (child) {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");

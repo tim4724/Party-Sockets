@@ -123,13 +123,13 @@ describe.skipIf(!LIVE)("live", () => {
     for (const { id } of machines) {
       const { host, instance } = await create(id, 1);
       expect(instance).toBe(id);
-      host.ws.close();
+      host.send({ type: "close_room" });
     }
   }, 30000);
 
   test.skipIf(single)("?instance= routes away from the LB default", async () => {
     const probe = await create(undefined, 1);
-    probe.host.ws.close();
+    probe.host.send({ type: "close_room" });
     const other = machines.find((m) => m.id !== probe.instance)!;
     expect((await create(other.id, 1)).instance).toBe(other.id);
   });

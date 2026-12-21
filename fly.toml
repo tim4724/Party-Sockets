@@ -2,8 +2,8 @@ app = "party-sockets"
 primary_region = "fra"
 
 # Give the relay's drain logic up to 5 min to let active games finish before
-# forced shutdown. Empty machines stop instantly because drain exits as soon
-# as no rooms remain.
+# forced shutdown. Drain exits as soon as no rooms remain, so a machine without
+# rooms stops instantly. A room everyone left still counts for 30 s.
 kill_timeout = 300
 
 # Fly's autostop ignores open WebSockets: with two machines running in a region

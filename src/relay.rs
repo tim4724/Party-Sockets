@@ -83,6 +83,10 @@ impl Room {
 type ClientKey = [u8; 32];
 const MAX_ROOM_SLOTS: usize = 8192;
 const MAX_SLOTS: usize = 262_144; // 32 MiB at 128 bytes per map entry
+const HOST_GRACE: Duration = Duration::from_secs(120);
+const EMPTY_GRACE: Duration = Duration::from_secs(30);
+// Open connections do not bound empty rooms. Each can retain a 16 KiB state.
+const MAX_EMPTY_ROOMS: usize = 1024;
 
 // Only a plain JSON integer, so 1.0 and 1e0 are rejected.
 fn integer(raw: &RawValue) -> Option<u64> {
@@ -279,7 +283,9 @@ impl Relay {
         };
         let key: ClientKey = Sha256::digest(id).into();
         let existing = room.ids.get(&key).copied();
-        if room.active.len() as u64 >= room.limit
+        // An absent host keeps its seat. Losing it to a guest would end the game.
+        let reserved = existing != Some(0) && !room.active.contains_key(&0);
+        if (room.active.len() + usize::from(reserved)) as u64 >= room.limit
             && !existing.is_some_and(|i| room.active.contains_key(&i))
         {
             return peer.error("Room is full");
@@ -297,10 +303,12 @@ impl Relay {
                 room.remember(key)
             }
         };
-        let old = room.active.insert(index, peer.clone());
         if index == 0 {
             room.expires = None;
+        } else if room.active.is_empty() {
+            room.expires = Some(Instant::now() + HOST_GRACE);
         }
+        let old = room.active.insert(index, peer.clone());
         *slot = Some(Slot::new(code.into(), index));
         let peers: Vec<_> = room.active.keys().filter(|&&i| i != index).collect();
         let mut reply = json!({"type":"joined","room":code,"index":index,"peers":peers});
@@ -363,10 +371,15 @@ impl Relay {
         }
         room.active.remove(&index);
         if room.active.is_empty() {
-            return self.close_room(&code);
+            room.expires = Some(Instant::now() + EMPTY_GRACE);
+            let empty = self.rooms.values().filter(|r| r.active.is_empty());
+            if empty.count() > MAX_EMPTY_ROOMS {
+                self.close_room(&code);
+            }
+            return;
         }
         if index == 0 {
-            room.expires = Some(Instant::now() + Duration::from_secs(120));
+            room.expires = Some(Instant::now() + HOST_GRACE);
         }
         room.broadcast(
             None,
@@ -485,5 +498,45 @@ mod tests {
         relay.expire(original + Duration::from_secs(120));
         assert!(relay.rooms.is_empty());
         assert_eq!(relay.slots, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_room_waits_briefly_and_a_returning_guest_waits_for_the_host() {
+        let cfg = Config::load();
+        let mut relay = Relay::default();
+        let peer = Rc::new(Peer::new("game".into(), relay.queued.clone()));
+        let create = r#"{"type":"create","clientId":"host","maxClients":2}"#;
+        let mut slot = None;
+        relay.message(&cfg, &peer, &mut slot, create);
+        let code = slot.as_ref().unwrap().code.clone();
+        relay.leave(&peer, slot.take().unwrap());
+        tokio::time::advance(EMPTY_GRACE - Duration::from_secs(1)).await;
+        relay.expire(Instant::now());
+
+        let join = json!({"type":"join","clientId":"guest","room":code}).to_string();
+        // A draining relay still lets players back in.
+        relay.draining = true;
+        relay.message(&cfg, &peer, &mut slot, &join);
+        relay.draining = false;
+        assert_eq!(
+            relay.rooms[&code].expires,
+            Some(Instant::now() + HOST_GRACE)
+        );
+        tokio::time::advance(HOST_GRACE - Duration::from_secs(1)).await;
+        relay.expire(Instant::now());
+        relay.leave(&peer, slot.take().unwrap());
+        tokio::time::advance(EMPTY_GRACE - Duration::from_secs(1)).await;
+        relay.expire(Instant::now());
+        assert!(relay.rooms.contains_key(&code));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        relay.expire(Instant::now());
+        assert!(relay.rooms.is_empty());
+
+        for _ in 0..MAX_EMPTY_ROOMS + 1 {
+            relay.message(&cfg, &peer, &mut slot, create);
+            relay.leave(&peer, slot.take().unwrap());
+        }
+        assert_eq!(relay.rooms.len(), MAX_EMPTY_ROOMS);
+        assert_eq!(relay.slots, MAX_EMPTY_ROOMS);
     }
 }

@@ -11,7 +11,7 @@ The first half of this page is for game clients. To host a relay yourself, start
 - Clients pick their own `clientId`. It stays server-side as the secret for their slot, so reconnecting with the same `clientId` resumes that slot.
 - Messages are **broadcast** to every peer or **sent** to one peer by index.
 - The host (slot `0`) can retain one **state** snapshot. The server replays it to any client on join or reconnect and pushes it live on every update. It lasts only as long as the room.
-- Rooms are cleaned up when empty.
+- An empty room stays open for 30 seconds, so everyone can reconnect after a shared network drop.
 
 ## Usage
 
@@ -81,7 +81,7 @@ ws.onmessage = (event) => {
 
 Joining with the same `clientId` replaces the old connection in the same slot; no special reconnect message needed. The server closes the previous WebSocket with code `4000` and reason `"replaced"`. Treat that as terminal in your reconnect loop, otherwise the new connection will be torn down by the next replacement.
 
-Since the `clientId` stays on the original client, another connection can't *take over* your slot, but they can fill the cap spot it freed when you disconnected. Reconnect is best-effort: if the room re-filled while you were gone you'll get `Room is full`.
+Since the `clientId` stays on the original client, another connection can't *take over* your slot, but they can fill the cap spot a guest freed by disconnecting. Guest reconnect is best-effort: if the room re-filled while you were gone you'll get `Room is full`. The host's spot stays reserved.
 
 Hosts reconnect like guests: send `join` with the original `clientId` and room code, not another `create`.
 
@@ -100,8 +100,8 @@ If a pinned WebSocket fails to open, check `GET /room/:code` without `instance`.
 A room ends in one of three ways. Once closed, it disappears from the owner immediately and a successful search returns **404**.
 
 - **The host closes it.** The host sends `close_room`; every member (the host included) receives WebSocket close `4001` / `"room closed"`.
-- **The host stays gone.** If the host's socket drops and no connection reclaims slot `0` within **2 minutes**, the room is torn down and remaining members get the same `4001` close. Within the window the room stays fully live, so a rebooting host device picks up right where it left off.
-- **Everyone leaves.** A room with no connected members is deleted at once.
+- **The host stays gone.** If the host's socket drops while others stay connected and no connection reclaims slot `0` within **2 minutes**, the room is torn down and remaining members get the same `4001` close. Within the window the room stays fully live, so a rebooting host device picks up right where it left off.
+- **Everyone leaves.** A room with no connected members is deleted after **30 seconds**, or at once if the relay already holds 1,024 empty rooms. If a guest returns first, the host gets another 2 minutes. Send `close_room` to end a game without the wait.
 
 Treat `4001` as terminal: the room is gone, so surface "game over / room closed" to the player instead of reconnecting.
 
@@ -179,7 +179,7 @@ Each WebSocket message must be a JSON object with a string `type`. The server re
 | code | reason | meaning | reconnect? |
 |------|--------|---------|------------|
 | `4000` | `replaced` | A newer connection joined with your `clientId` and took over the slot | No |
-| `4001` | `room closed` | The host closed the room or stayed gone for 2 minutes | No, the room is gone |
+| `4001` | `room closed` | The host closed the room or stayed gone too long | No, the room is gone |
 | `1009` | `message too large` | An incoming message exceeded 256 KiB | Yes, without resending that message |
 | `1013` | `slow consumer`, `server busy` or `message timeout` | The connection stalled or the relay is under memory pressure | Yes, with the same `clientId` |
 
