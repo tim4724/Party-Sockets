@@ -219,8 +219,8 @@ async fn route(app: Rc<App>, mut req: Request<Incoming>) -> Response {
             }
         }
         if api.is_some() {
-            let mut res = match app.relay.borrow().rooms.get(code) {
-                Some(room) => json(200, room.info().to_string()),
+            let mut res = match app.relay.borrow().room_info(code) {
+                Some(info) => json(200, info.to_string()),
                 None => json(404, r#"{"error":"Room not found"}"#),
             };
             if let Ok(id) = cfg.instance.parse() {
@@ -323,7 +323,6 @@ async fn run() -> std::io::Result<()> {
     spawn_local(async move { fly::load_siblings(&startup).await });
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut last_room = Instant::now();
     let mut tick = interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -331,16 +330,9 @@ async fn run() -> std::io::Result<()> {
             _ = term.recv() => app.relay.borrow_mut().draining = true,
             _ = interrupt.recv() => app.relay.borrow_mut().draining = true,
             _ = tick.tick() => {
-                let mut relay = app.relay.borrow_mut();
-                if !relay.rooms.is_empty() {
-                    last_room = Instant::now();
-                }
-                let idle = app.cfg.idle_exit.is_some_and(|t| last_room.elapsed() >= t);
-                // Let pending terminal WebSocket frames reach their sockets.
-                if (relay.draining || idle) && relay.rooms.is_empty() && relay.queued.drained() {
+                if app.relay.borrow_mut().tick(Instant::now(), app.cfg.idle_exit) {
                     return Ok(());
                 }
-                relay.expire(Instant::now());
             }
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => serve_http(app.clone(), stream),

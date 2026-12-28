@@ -97,7 +97,9 @@ If a pinned WebSocket fails to open, check `GET /room/:code` without `instance`.
 
 ### Room lifetime
 
-A room ends in one of three ways. Once closed, it disappears from the owner immediately and a successful search returns **404**.
+Rooms, slot identities and snapshots live in memory on the machine that created the room. A restart of the relay process ends its games, even during a reconnect window.
+
+While the relay is running, a room ends in one of three ways. Once closed, it disappears from the owner immediately and a successful search returns **404**.
 
 - **The host closes it.** The host sends `close_room`; every member (the host included) receives WebSocket close `4001` / `"room closed"`.
 - **The host stays gone.** If the host's socket drops while others stay connected and no connection reclaims slot `0` within **2 minutes**, the room is torn down and remaining members get the same `4001` close. Within the window the room stays fully live, so a rebooting host device picks up right where it left off.
@@ -350,4 +352,4 @@ Without `FLY_APP_NAME`, the server ignores routing hints and handles all request
 
 Fly sets `fly-replay-src` on a replayed request. The receiving machine can still route it to a sibling. If the request landed outside the room's home region and Fly DNS lists no started machine there, the room cannot exist, so the relay treats it as missing instead of replaying again. When [a replay fails](https://docs.fly.io/networking/dynamic-request-routing#the-fly-replay-failed-header), Fly returns the request with `fly-replay-failed` and forbids another replay. A pinned HTTP request that lands on the wrong machine receives a 302 redirect with `instance` removed. Other failed replays receive 503, including WebSocket handshakes before the upgrade. Fly can reject malformed machine IDs before fallback.
 
-A draining machine keeps its open rooms and replays new WebSockets that carry neither a room code nor a pin to another machine, so hosts can still create rooms during a deploy.
+A draining machine keeps its open rooms and replays new WebSockets that carry neither a room code nor a pin to another machine, so hosts can still create rooms during a deploy. Both [Fly](fly.toml) and the [Kubernetes preview](k8s/ws-dev.yaml) allow up to five minutes for games to finish before shutdown. Rooms do not migrate to the new process.

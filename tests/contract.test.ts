@@ -540,12 +540,14 @@ test("SIGTERM rejects new games, supports active rooms and exits cleanly when em
 test("an idle relay exits cleanly, but never while a room is open", async () => {
   const relay = await start({ IDLE_EXIT_SECONDS: "1" });
   const { host } = await create(relay);
-  await Bun.sleep(2500);
+  await Bun.sleep(2000);
   expect(relay.proc.exitCode).toBeNull();
+  const closedAt = Date.now();
   host.send({ type: "close_room" });
   await host.closed(4001, "room closed");
   expect(await relay.proc.exited).toBe(0);
-});
+  expect(Date.now() - closedAt).toBeGreaterThanOrEqual(1000);
+}, 10_000);
 
 test("a draining Fly machine hands new hosts to another machine", async () => {
   const relay = await start({ FLY_APP_NAME: flyApp });
