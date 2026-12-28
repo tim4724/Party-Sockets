@@ -197,7 +197,7 @@ ws.send(JSON.stringify({
 
 The relay fills in `{room}` and `{instance}` when creating the room. In this example the controller reads the machine ID from the URL fragment and adds `?instance=00bb33ff` to its WebSocket URL. A launcher can open the returned controller URL unchanged after validating its destination.
 
-The template must be an absolute `https:` URL, at most 512 bytes, free of spaces and control characters, with balanced braces and no other placeholders. Keep `{instance}` in the path, query or fragment because it is empty when the relay runs outside Fly without `INSTANCE_ID`.
+The template must start with `https://` followed by a host. It can contain up to 512 bytes, with balanced braces, no other placeholders, and no spaces or control characters. The relay checks the URL after substitution. Keep `{instance}` in the path, query or fragment because it is empty when the relay runs outside Fly without `INSTANCE_ID`.
 
 ## Limits
 

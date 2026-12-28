@@ -162,6 +162,7 @@ test("controller template validation and 512-byte UTF-8 limit", async () => {
   const cases = [
     [123, "url must be a string"],
     ["/relative", "url is not a valid URL"],
+    ["https:/controller.example/play", "url is not a valid URL"],
     ["http://example.com", "url must be an https URL"],
     [prefix + "{unknown}", "Unknown url placeholder: {unknown}"],
     [prefix + "{room", "url has an unmatched placeholder brace"],

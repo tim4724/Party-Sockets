@@ -68,22 +68,27 @@ pub fn controller(template: &str, room: &str, instance: &str) -> Result<String, 
         }
         rest = suffix;
     }
-    let dummy = template
-        .replace("{room}", "room")
-        .replace("{instance}", "instance");
-    if dummy.contains(['{', '}']) {
+    // Validate the actual destination. The instance can be empty outside Fly.
+    let resolved = template
+        .replace("{room}", room)
+        .replace("{instance}", &encode(instance));
+    if resolved.contains(['{', '}']) {
         return Err("url has an unmatched placeholder brace".into());
     }
-    if Url::parse(&dummy)
-        .map_err(|_| "url is not a valid URL")?
-        .scheme()
-        != "https"
-    {
+    let url = Url::parse(&resolved).map_err(|_| "url is not a valid URL")?;
+    if url.scheme() != "https" {
         return Err("url must be an https URL".into());
     }
-    Ok(template
-        .replace("{room}", room)
-        .replace("{instance}", &encode(instance)))
+    // The URL parser repairs missing or extra slashes. Native launchers need
+    // an explicit host in the original spelling we return to them.
+    if resolved
+        .split_once(':')
+        .and_then(|(_, rest)| rest.strip_prefix("//"))
+        .is_none_or(|rest| rest.starts_with(['/', '\\']))
+    {
+        return Err("url is not a valid URL".into());
+    }
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -100,11 +105,36 @@ mod tests {
         assert_eq!(region_of("E64fHZ"), Some("iad"));
     }
     #[test]
+    fn controller_requires_an_explicit_https_authority() {
+        for invalid in [
+            "https:controller.example/play",
+            "https:/controller.example/play",
+            r"https:\controller.example/play",
+            r"https:/\controller.example/play",
+            r"https:\\controller.example/play",
+            "https:///controller.example/play",
+            r"https://\controller.example/play",
+        ] {
+            assert!(controller(invalid, "ABCDEF", "").is_err(), "{invalid}");
+        }
+        assert_eq!(
+            controller("HTTPS://controller.example/{room}", "ABCDEF", "").unwrap(),
+            "HTTPS://controller.example/ABCDEF"
+        );
+    }
+
+    #[test]
     fn url_encoding() {
         assert_eq!(
             controller("https://x/{instance}/{room}", "ABCDEF", "a ?/").unwrap(),
             "https://x/a%20%3F%2F/ABCDEF"
         );
         assert!(controller("https://x/}", "", "").is_err());
+        assert!(controller("https://{instance}", "ABCDEF", "").is_err());
+        assert!(controller("https://{instance}/play/{room}", "ABCDEF", "").is_err());
+        assert_eq!(
+            controller("https://x/{room}#{instance}", "ABCDEF", "").unwrap(),
+            "https://x/ABCDEF#"
+        );
     }
 }
