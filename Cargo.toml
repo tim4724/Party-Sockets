@@ -23,7 +23,7 @@ tokio-tungstenite = "0.30"
 url = "2"
 
 [dev-dependencies]
-tokio = { version = "=1.54.2", features = ["test-util"] }
+tokio = { version = "=1.55.0", features = ["test-util"] }
 
 [profile.release]
 lto = "thin"
