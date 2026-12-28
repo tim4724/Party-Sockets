@@ -108,11 +108,11 @@ pub async fn find(app: &App, code: &str) -> Lookup {
     // Never queue requests. Both attempts and the delay share one slot and deadline.
     let _slot = app.searches.try_acquire().map_err(|_| ())?;
     timeout(Duration::from_secs(3), async {
-        if let Ok(found) = discover(app, code).await {
+        if let Ok(found) = discover(app, code, true).await {
             return Ok(found);
         }
         sleep(Duration::from_millis(rand::random_range(100..=200))).await;
-        discover(app, code).await
+        discover(app, code, false).await
     })
     .await
     .map_err(|_| ())?
@@ -173,22 +173,21 @@ pub async fn load_siblings(app: &App) -> Result<Siblings, ()> {
 async fn ask(app: &App, code: &str, id: &str, ip: Option<Ipv6Addr>) -> Lookup {
     let ip = ip.ok_or(())?;
     let port = app.cfg.port;
-    // DNS lists a machine for some seconds after it stops, and a stopped machine
-    // never answers. A running one accepts within milliseconds, even when busy.
     // TCP resends a lost SYN only after a second, so try a new connection first.
     let connect = || timeout(Duration::from_millis(250), TcpStream::connect((ip, port)));
     let mut stream = connect().await;
     if stream.is_err() {
         stream = connect().await;
     }
-    let Ok(stream) = stream else {
-        return Ok(None);
+    // A timeout cannot rule out a live room. Retry with a fresh machine list.
+    let Ok(Ok(stream)) = stream else {
+        return Err(());
     };
     let host = format!("{id}.vm.{}.internal:{port}", app.cfg.fly);
-    probe(stream.map_err(|_| ())?, &host, code, id).await
+    probe(stream, &host, code, id).await
 }
 
-async fn discover(app: &App, code: &str) -> Lookup {
+async fn discover(app: &App, code: &str, retry_empty: bool) -> Lookup {
     // Fly DNS can stall on one host while the private network still works.
     // Two queries at the 1 s each seen in production must fit, or the saved
     // list would never update there.
@@ -201,6 +200,10 @@ async fn discover(app: &App, code: &str) -> Lookup {
             app.siblings.borrow().clone().ok_or(())?
         }
     };
+    // A newly started owner may be missing from the first DNS answer.
+    if retry_empty && siblings.is_empty() {
+        return Err(());
+    }
     let mut probes = siblings
         .iter()
         .map(|(id, ip)| ask(app, code, id, *ip))
@@ -272,6 +275,7 @@ mod tests {
     enum Peer {
         Http(&'static [u16]),
         Waking,
+        Alone,
         DnsError,
         Refused,
         Slow,
@@ -286,8 +290,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lookup_sees_peer_that_woke_before_dns_ttl_expired() {
+    async fn lookup_refreshes_a_list_that_only_contains_us() {
         assert_eq!(lookup(Peer::Waking).await, Ok(Some("two".into())));
+        assert_eq!(lookup(Peer::Alone).await, Ok(None));
     }
 
     #[tokio::test]
@@ -377,7 +382,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sibling_that_never_accepts_has_no_room() {
+    async fn sibling_that_never_accepts_is_inconclusive() {
         // A full backlog drops new connections, like a stopped machine.
         let socket = tokio::net::TcpSocket::new_v6().unwrap();
         socket.bind("[::1]:0".parse().unwrap()).unwrap();
@@ -390,7 +395,7 @@ mod tests {
         let (_udp, app) = fixture(addr.port()).await;
         let search = ask(&app, "ABCDEF", "two", Some(Ipv6Addr::LOCALHOST));
         let found = timeout(Duration::from_secs(2), search).await;
-        assert_eq!(found, Ok(Ok(None)));
+        assert_eq!(found, Ok(Err(())));
 
         // Dropping only the first attempt must not hide the room.
         let search = ask(&app, "ABCDEF", "two", Some(Ipv6Addr::LOCALHOST));
@@ -554,7 +559,9 @@ mod tests {
                     query.name.to_string().to_lowercase().as_str(),
                     query.query_type,
                 ) {
-                    ("vms.test.internal.", RecordType::TXT) if waking => {
+                    ("vms.test.internal.", RecordType::TXT)
+                        if waking || matches!(peer, Peer::Alone) =>
+                    {
                         waking = false;
                         RData::TXT(TXT::try_new([b"one fra".as_slice()].into_iter()).unwrap())
                     }
@@ -608,9 +615,6 @@ mod tests {
             }
         };
         let traffic = async {
-            if matches!(peer, Peer::Waking) {
-                assert_eq!(find(&app, "ABCDEF").await, Ok(None));
-            }
             let (found, _) = tokio::join!(find(&app, "ABCDEF"), sibling);
             found
         };
