@@ -92,14 +92,17 @@ export async function openClient(ws: WebSocket) {
     ws.onerror = () => reject(new Error(`Failed to connect to ${ws.url}`));
   });
 
-  async function next() {
+  async function nextText() {
     const { value } = await events.read();
     if (!value) throw new Error("Socket already closed");
     if ("code" in value) {
       throw new Error(`Unexpected close ${value.code}: ${value.reason}`);
     }
     if (typeof value.data !== "string") throw new Error("Expected a text frame");
-    return JSON.parse(value.data);
+    return value.data;
+  }
+  async function next() {
+    return JSON.parse(await nextText());
   }
   function send(message: object) {
     ws.send(JSON.stringify(message));
@@ -114,5 +117,5 @@ export async function openClient(ws: WebSocket) {
     const { value } = await events.read();
     expect(value).toEqual({ code, reason });
   }
-  return { ws, next, send, receive, error, closed };
+  return { ws, nextText, next, send, receive, error, closed };
 }

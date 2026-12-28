@@ -150,7 +150,7 @@ sequenceDiagram
 
 ## Protocol reference
 
-Each WebSocket message must be a JSON object with a string `type`. The server returns an `error` for malformed messages and keeps the connection open. Write `maxClients` and `to` as plain JSON integers such as `4`, not `4.0` or `4e0`.
+Each WebSocket message must be a JSON object with a string `type`. The server returns an `error` for malformed messages and keeps the connection open. Write `maxClients` and `to` as plain JSON integers such as `4`. The relay rejects `4.0` and `4e0`. It forwards and replays the original JSON bytes of the `data` value, including any whitespace inside arrays and objects.
 
 ### Client → Server
 
@@ -256,7 +256,7 @@ All series are labeled with `instance`, `region`, `version`.
 
 ## Run
 
-The relay is a single Rust binary that listens on port 3000 by default.
+The relay is a single Rust binary that listens on port 3000 by default. Local builds with rustup, CI and Docker all use the compiler pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
 
 ```sh
 cargo build --locked --release
@@ -289,7 +289,9 @@ Import [`ops/grafana-dashboard.json`](ops/grafana-dashboard.json) into Grafana w
 ## Test
 
 ```sh
-# Unit tests (need IPv6 loopback for the peer discovery tests)
+# Rust checks (the peer discovery tests need IPv6 loopback)
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 
 # Black-box tests against the debug binary, run with Bun

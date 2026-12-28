@@ -356,28 +356,28 @@ test("16 KiB includes serialized UTF-8 quotes and failed updates preserve retain
   await guest.receive({ type: "state", data });
 });
 
-test("snapshot size counts the bytes sent and unusual valid payloads replay", async () => {
+test("send and set_state preserve the original JSON bytes, including on replay", async () => {
   const relay = await start();
   const { host, join } = await create(relay);
   const guest = await join("guest", 1, [0]);
   await host.receive({ type: "peer_joined", index: 1 });
   const deep = "[".repeat(200) + "0" + "]".repeat(200);
   for (const raw of [
-    '{"b":1,"a":2.0,"c":1e2}',
+    '{"b":1, "a":2.0, "c":1e2, "b":3}',
     "[" + "1e20,".repeat(800) + "0]",
     '"\\ud800"',
     deep,
   ]) {
+    host.ws.send(`{"type":"send","data":${raw}}`);
+    expect(await guest.nextText()).toBe(`{"type":"message","from":0,"data":${raw}}`);
     host.ws.send(`{"type":"set_state","data":${raw}}`);
-    const state = await guest.next();
-    expect(state.type).toBe("state");
-    expect(JSON.stringify(state.data)).toBe(JSON.stringify(JSON.parse(raw)));
+    expect(await guest.nextText()).toBe(`{"type":"state","data":${raw}}`);
   }
   // 20 KiB as sent, although JSON.stringify would shorten each 1.0 to 1.
   host.ws.send('{"type":"set_state","data":[' + "1.0,".repeat(5000) + "0]}");
   await host.error("State too large");
   const late = await join("late", 2, [0, 1]);
-  expect(JSON.stringify((await late.next()).data)).toBe(deep);
+  expect(await late.nextText()).toBe(`{"type":"state","data":${deep}}`);
 });
 
 test("Prometheus live gauges fall on close while per-origin counters persist", async () => {

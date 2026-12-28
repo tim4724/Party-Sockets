@@ -1,5 +1,9 @@
-FROM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS build
+FROM rust:1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS build
 WORKDIR /app
+# The image can lag a Rust release. Cache the same toolchain CI uses.
+COPY rust-toolchain.toml ./
+RUN rustup toolchain install --no-self-update --no-update
+
 ARG TARGETARCH
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
