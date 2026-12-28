@@ -306,7 +306,11 @@ LIVE_URL=https://your-relay.example.com bun test ./tests/live.test.ts
 
 [The black-box suite](tests/contract.test.ts) starts a fresh relay process for each test. Set `RELAY_BIN` to test another executable, and `CONTRACT_SLOW=1` to include the real two-minute host disconnect timeout.
 
-The [live tests](tests/live.test.ts) verify routing between deployed Fly machines. They list the machines with the `fly` CLI, which needs auth. Pass `LIVE_MACHINES=id1:region1,id2:region2` to override. Multi-machine tests skip on single-machine deployments. The stale-instance test uses a retired machine ID for the default Fly app, `party-sockets`. For another app, set `FLY_APP_NAME`. The stale-instance test then skips unless `LIVE_STALE_INSTANCE` names a retired machine of that app.
+The [live tests](tests/live.test.ts) use the authenticated `fly` CLI to list machines. A failed lookup, an empty list or a malformed machine entry fails the suite. Set `LIVE_MACHINES=id1:region1,id2:region2` to supply the list yourself.
+
+Multi-machine tests skip on single-machine deployments. For a single relay outside Fly, set `LIVE_MACHINES=local FLY_APP_NAME=local` alongside `LIVE_URL`.
+
+The stale-instance test uses a retired machine ID for the default Fly app, `party-sockets`. For another app, set `FLY_APP_NAME`. The stale-instance test then skips unless `LIVE_STALE_INSTANCE` names a retired machine of that app.
 
 For a cold-start check, set `LIVE_MACHINES` to two already stopped machines in one region and run the live tests with `-t "first lookup"`. The test creates a room on one machine and immediately sends the first lookup through its sibling.
 

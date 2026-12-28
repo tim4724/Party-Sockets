@@ -27,18 +27,21 @@ function listMachines(): Machine[] {
       return { id, region };
     }).filter((m) => m.id);
   }
-  try {
-    const proc = Bun.spawnSync(["fly", "machines", "list", "--json", "--app", FLY_APP]);
-    if (proc.exitCode !== 0) return [];
-    return JSON.parse(proc.stdout.toString())
-      .filter((m: any) => m.state !== "destroyed")
-      .map((m: any) => ({ id: m.id, region: m.region }));
-  } catch {
-    return [];
-  }
+  const proc = Bun.spawnSync(["fly", "machines", "list", "--json", "--app", FLY_APP]);
+  if (proc.exitCode !== 0) throw new Error("Cannot list Fly machines. Check fly auth or set LIVE_MACHINES.");
+  const machines: unknown = JSON.parse(proc.stdout.toString());
+  if (!Array.isArray(machines)) throw new Error("Invalid Fly machine list.");
+  return machines.filter(m => {
+    if (m?.state === "destroyed") return false;
+    if (!m || [m.id, m.region, m.state].some(v => typeof v !== "string" || !v.trim())) {
+      throw new Error("Invalid Fly machine entry. Expected id, region and state.");
+    }
+    return true;
+  });
 }
 
 const machines = LIVE ? listMachines() : [];
+if (LIVE && !machines.length) throw new Error("No machines found for the requested live test.");
 const single = machines.length < 2;
 const byRegion = new Map(machines.filter((m) => m.region).map((m) => [m.region, m]));
 
