@@ -362,11 +362,7 @@ pub async fn serve(app: Rc<App>, socket: Upgraded, origin: String) {
                 ws.get_mut().received(&message);
                 heartbeat = Heartbeat::Active(Instant::now());
                 match message {
-                    Message::Text(text) => app
-                        .relay
-                        .borrow_mut()
-                        .message(&app.cfg, &peer, &mut slot, &text),
-                    Message::Binary(data) => match std::str::from_utf8(&data) {
+                    Message::Text(_) | Message::Binary(_) => match message.to_text() {
                         Ok(text) => app
                             .relay
                             .borrow_mut()

@@ -202,7 +202,7 @@ test("broadcast excludes sender and other rooms, targeted messages stay private"
   // Request a known response on each socket to expose any extra frames
   // without guessing how long a quiet socket should take.
   for (const client of [host, a, b, other.host]) {
-    for (const to of [99, -1, "1", 1.5, null]) {
+    for (const to of [99, -1, "1", 1.5, null, 2 ** 32]) {
       client.send({ type: "send", to, data: null });
       await client.error("Target peer not found");
     }
@@ -214,6 +214,10 @@ test("in-room envelope errors, ordered bursts and long text frames", async () =>
   const { host, join } = await create(relay);
   const guest = await join("guest", 1, [0]);
   await host.receive({ type: "peer_joined", index: 1 });
+  host.ws.send(new Uint8Array([0xff]));
+  await host.error("Invalid JSON");
+  host.ws.send(new TextEncoder().encode('{"type":"send","data":"hello"}'));
+  await guest.receive({ type: "message", from: 0, data: "hello" });
   host.ws.send('["send",0,"wrong envelope"]');
   await host.error("Expected an object with a string type");
   host.ws.send('{"type":"send","data":{"broken":}}');

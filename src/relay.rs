@@ -96,8 +96,8 @@ const EMPTY_GRACE: Duration = Duration::from_secs(30);
 const MAX_EMPTY_ROOMS: usize = 1024;
 
 // Only a plain JSON integer, so 1.0 and 1e0 are rejected.
-fn integer(raw: &RawValue) -> Option<u64> {
-    raw.get().parse().ok().filter(|n| *n < 1 << 53)
+fn max_clients(raw: &RawValue) -> Option<u64> {
+    raw.get().parse().ok().filter(|n| *n > 0 && *n < 1 << 53)
 }
 
 #[derive(Deserialize)]
@@ -180,14 +180,10 @@ impl Relay {
         let Some(kind) = msg.kind.and_then(string) else {
             return peer.error("Expected an object with a string type");
         };
-        match kind.as_ref() {
-            "create" | "join" => {
-                if kind == "create" && self.draining {
-                    return peer.error("Server draining");
-                }
-                if slot.is_some() {
-                    return peer.error("Already in a room");
-                }
+        match (kind.as_ref(), slot.as_ref()) {
+            ("create", _) if self.draining => peer.error("Server draining"),
+            ("create" | "join", Some(_)) => peer.error("Already in a room"),
+            ("create" | "join", None) => {
                 let Some(id) = msg.client_id.and_then(string).filter(|s| !s.is_empty()) else {
                     return peer.error("clientId is required");
                 };
@@ -197,17 +193,11 @@ impl Relay {
                     self.join(peer, slot, &id, &msg);
                 }
             }
-            "send" | "set_state" | "close_room" => {
-                let Some(s) = slot else {
-                    return peer.error("Not in a room");
-                };
-                match kind.as_ref() {
-                    "send" => self.send(peer, s, msg.to.map(integer), msg.data.map(RawValue::get)),
-                    "set_state" => self.set_state(peer, s, msg.data),
-                    _ if s.index != 0 => peer.error("Only the host can close the room"),
-                    _ => self.close_room(&s.code),
-                }
-            }
+            ("send" | "set_state" | "close_room", None) => peer.error("Not in a room"),
+            ("send", Some(s)) => self.send(peer, s, &msg),
+            ("set_state", Some(s)) => self.set_state(peer, s, msg.data),
+            ("close_room", Some(s)) if s.index == 0 => self.close_room(&s.code),
+            ("close_room", Some(_)) => peer.error("Only the host can close the room"),
             _ => peer.error("Unknown message type"),
         }
     }
@@ -243,7 +233,7 @@ impl Relay {
         id: &str,
         msg: &Envelope<'_>,
     ) {
-        let Some(limit) = msg.max_clients.and_then(integer).filter(|n| *n > 0) else {
+        let Some(limit) = msg.max_clients.and_then(max_clients) else {
             return peer.error("maxClients must be a positive safe integer");
         };
         let code = loop {
@@ -252,13 +242,16 @@ impl Relay {
                 break code;
             }
         };
-        let url = match msg.url.map(string) {
-            None => None,
-            Some(Some(s)) => match controller(&s, &code, &cfg.instance) {
+        let url = if let Some(raw) = msg.url {
+            let Some(template) = string(raw) else {
+                return peer.error("url must be a string");
+            };
+            match controller(&template, &code, &cfg.instance) {
                 Ok(url) => Some(url),
                 Err(e) => return peer.error(&e),
-            },
-            Some(_) => return peer.error("url must be a string"),
+            }
+        } else {
+            None
         };
         if self.slots >= MAX_SLOTS {
             return peer.error("Server full");
@@ -350,7 +343,7 @@ impl Relay {
         }
     }
 
-    fn send(&mut self, peer: &Peer, s: &Slot, target: Option<Option<u64>>, data: Option<&str>) {
+    fn send(&mut self, peer: &Peer, s: &Slot, msg: &Envelope<'_>) {
         let Some(room) = self.rooms.get(&s.code) else {
             return peer.error("Room not found");
         };
@@ -358,22 +351,21 @@ impl Relay {
             return self.close_room(&s.code);
         }
         let index = s.index;
-        let recipient = match target {
+        let (recipient, count) = match msg.to {
             None if room.active.len() == 1 => return,
-            None => None,
-            Some(to) => match to.and_then(|i| room.active.get(&(i as usize))) {
-                Some(recipient) => Some(recipient),
-                None => return peer.error("Target peer not found"),
-            },
+            None => (None, room.active.len() - 1),
+            Some(raw) => {
+                // Only an omitted target broadcasts. An invalid target must fail.
+                let to = raw.get().parse::<usize>().ok();
+                let Some(target) = to.and_then(|i| room.active.get(&i)) else {
+                    return peer.error("Target peer not found");
+                };
+                (Some(target), 1)
+            }
         };
-        let payload = match data {
-            Some(data) => Text::frame(&[&s.prefix, data, "}"]),
+        let payload = match msg.data {
+            Some(data) => Text::frame(&[&s.prefix, data.get(), "}"]),
             None => format!(r#"{{"type":"message","from":{index}}}"#).into(),
-        };
-        let count = if recipient.is_some() {
-            1
-        } else {
-            room.active.len() - 1
         };
         if !self.queued.can_send(&payload, count) {
             return peer.error("Server busy");
