@@ -69,8 +69,10 @@ test("room lookup, controller URL, live counts and final disconnect", async () =
   await host.receive({ type: "peer_joined", index: 1 });
   const info = await relay.get(`/room/${room}`);
   expect(info.status).toBe(200);
+  expect(info.headers.get("cache-control")).toBe("no-store");
   expect((await relay.get(`/room/${room}`, { "fly-replay-failed": "reason=timeout" })).status).toBe(200);
   expect(info.headers.get("x-instance-id")).toBe("relay-1");
+  expect(info.headers.get("access-control-expose-headers")?.toLowerCase()).toBe("x-instance-id");
   expect(info.headers.get("access-control-allow-origin")).toBe("*");
   expect(await info.json()).toEqual({
     clients: 2, maxClients: 2, origin: "https://game.example",
@@ -96,6 +98,8 @@ test("room lookup, controller URL, live counts and final disconnect", async () =
   await back.closed(4001, "room closed");
   const response = await relay.get(`/room/${room}`);
   expect(response.status).toBe(404);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(response.headers.get("x-instance-id")).toBe("relay-1");
   expect(await response.json()).toEqual({ error: "Room not found" });
 });
 
@@ -458,7 +462,7 @@ test("Fly routes room codes and pins without replay loops", async () => {
   const packed = [...room].reduce((n, c) => n * 58 + alphabet.indexOf(c), 0);
   expect(Math.floor(packed / 2 ** 30)).toBe(6); // fra
   const remote = "E64fHZ"; // iad, region index 8, body 0
-  for (const path of [`/${remote}`, `/room/${remote}`]) {
+  for (const path of [`/${remote}`, `/room/${remote}`, "/%4564fHZ", "/room/%4564fHZ"]) {
     const replay = await relay.get(path);
     expect(replay.status).toBe(409);
     expect(replay.headers.get("fly-replay")).toBe("region=iad;timeout=5s;fallback=force_self");
@@ -472,6 +476,7 @@ test("Fly routes room codes and pins without replay loops", async () => {
   const clean = await relay.get("/health?instance=other&keep=yes", fallback);
   expect(clean.status).toBe(302);
   expect(clean.headers.get("location")).toBe("/health?keep=yes");
+  expect(clean.headers.get("cache-control")).toBe("no-store");
   expect(clean.headers.get("access-control-allow-origin")).toBe("*");
   const failed = { "fly-replay-failed": "region=iad;reason=timeout;elapsed_ms=5000" };
   const upgrade = { connection: "Upgrade", upgrade: "websocket" };
@@ -494,6 +499,14 @@ test("Fly routes room codes and pins without replay loops", async () => {
   const dashboard = await relay.get("/");
   expect(dashboard.status).toBe(302);
   expect(dashboard.headers.get("location")).toBe("https://dashboard.example/");
+});
+
+test("a stale pin redirect drops every instance hint and preserves repeated query values", async () => {
+  const relay = await start({ FLY_APP_NAME: flyApp });
+  const fallback = { "fly-replay-failed": "reason=no_candidate" };
+  const retry = await relay.get("/room/ABCDEF?instance=old&a=1&instance=older&a=2", fallback);
+  expect(retry.status).toBe(302);
+  expect(retry.headers.get("location")).toBe("/room/ABCDEF?a=1&a=2");
 });
 
 test("SIGTERM rejects new games, supports active rooms and exits cleanly when empty", async () => {

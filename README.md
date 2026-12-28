@@ -217,7 +217,7 @@ The memory budgets behind these limits are in [`src/socket.rs`](src/socket.rs) a
 
 ## HTTP API
 
-The JSON endpoints (`/health` and `/room/:code`) include `Access-Control-Allow-Origin: *`.
+The JSON endpoints (`/health` and `/room/:code`) include `Access-Control-Allow-Origin: *` and `Cache-Control: no-store`.
 
 ### `GET /health`
 
@@ -227,7 +227,7 @@ Liveness probe.
 
 ### `GET /room/:code`
 
-Look up a room. The 200 and 404 responses include the handling machine's ID in the `X-Instance-Id` response header.
+Look up a room. The 200 and 404 responses expose the handling machine's ID in the `X-Instance-Id` header, including to cross-origin browser clients. An empty room can still be joined during its 30-second grace period and reports `clients: 0`.
 
 - **200**, room found: `{ clients: number, maxClients: number, origin: string, url?: string }`
 - **404**, room not found: `{ error: "Room not found" }`

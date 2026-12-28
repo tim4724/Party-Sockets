@@ -97,13 +97,18 @@ fn json(status: u16, body: impl Into<Bytes>) -> Response {
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
-    cors(res)
+    api_headers(res)
 }
 
-fn cors(mut res: Response) -> Response {
+fn api_headers(mut res: Response) -> Response {
     res.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         header::HeaderValue::from_static("*"),
+    );
+    // A cached miss or stale pin can cut off a reconnect to a live game.
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
     );
     res
 }
@@ -119,6 +124,22 @@ fn redirect(location: &str) -> Response {
 
 fn unavailable() -> Response {
     json(503, r#"{"error":"Routing temporarily unavailable"}"#)
+}
+
+fn unpin(path: &str, query: &[u8]) -> Response {
+    // A retry must stay on this relay, even for an unusual request path.
+    if !path.starts_with('/') || path.starts_with("//") || path.contains('\\') {
+        return json(400, r#"{"error":"Invalid redirect path"}"#);
+    }
+    let mut clean = form_urlencoded::Serializer::new(String::new());
+    clean.extend_pairs(form_urlencoded::parse(query).filter(|(k, _)| k != "instance"));
+    let query = clean.finish();
+    let location = if query.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{query}")
+    };
+    api_headers(redirect(&location))
 }
 
 async fn route(app: Rc<App>, mut req: Request<Incoming>) -> Response {
@@ -142,15 +163,7 @@ async fn route(app: Rc<App>, mut req: Request<Incoming>) -> Response {
     if !cfg.fly.is_empty() && req.headers().contains_key("fly-replay-failed") {
         app.relay.borrow_mut().counters.replay_failures += 1;
         if !upgrade && pin.as_deref().is_some_and(|id| id != cfg.instance) {
-            let mut clean = form_urlencoded::Serializer::new(String::new());
-            clean.extend_pairs(form_urlencoded::parse(query).filter(|(k, _)| k != "instance"));
-            let query = clean.finish();
-            let location = if query.is_empty() {
-                path.to_string()
-            } else {
-                format!("{path}?{query}")
-            };
-            return cors(redirect(&location));
+            return unpin(path, query);
         }
         return unavailable();
     }
@@ -175,12 +188,14 @@ async fn route(app: Rc<App>, mut req: Request<Incoming>) -> Response {
     let api = path
         .strip_prefix("/room/")
         .filter(|s| !s.is_empty() && !s.contains('/'));
-    let code = api.or_else(|| path.strip_prefix('/').filter(|s| s.len() == 6));
-    if let Some(code) = code {
-        let code = percent_decode_str(code).decode_utf8_lossy();
+    let code = api
+        .or_else(|| path.strip_prefix('/'))
+        .map(|s| percent_decode_str(s).decode_utf8_lossy())
+        .filter(|s| api.is_some() || s.len() == 6);
+    if let Some(code) = code.as_deref() {
         if pin.is_none()
             && cfg.region_idx.is_some()
-            && let Some(region) = protocol::region_of(&code)
+            && let Some(region) = protocol::region_of(code)
         {
             let remote = region != cfg.region;
             if remote {
@@ -191,9 +206,9 @@ async fn route(app: Rc<App>, mut req: Request<Incoming>) -> Response {
                     return fly::replay("region", region);
                 }
             }
-            let local = app.relay.borrow().rooms.contains_key(code.as_ref());
+            let local = app.relay.borrow().rooms.contains_key(code);
             if !remote && !local {
-                match fly::find(&app, &code).await {
+                match fly::find(&app, code).await {
                     Ok(Some(id)) => return fly::replay("instance", &id),
                     Ok(None) => (),
                     Err(()) => {
@@ -204,12 +219,16 @@ async fn route(app: Rc<App>, mut req: Request<Incoming>) -> Response {
             }
         }
         if api.is_some() {
-            let mut res = match app.relay.borrow().rooms.get(code.as_ref()) {
+            let mut res = match app.relay.borrow().rooms.get(code) {
                 Some(room) => json(200, room.info().to_string()),
                 None => json(404, r#"{"error":"Room not found"}"#),
             };
             if let Ok(id) = cfg.instance.parse() {
                 res.headers_mut().insert("x-instance-id", id);
+                res.headers_mut().insert(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    header::HeaderValue::from_static("X-Instance-Id"),
+                );
             }
             return res;
         }
@@ -339,4 +358,18 @@ async fn run() -> std::io::Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::io::Result<()> {
     LocalSet::new().run_until(run()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpin_only_redirects_to_local_paths() {
+        for path in ["//other.example/", r"/\other.example/", "*"] {
+            let response = unpin(path, b"instance=old");
+            assert_eq!(response.status(), 400);
+            assert!(!response.headers().contains_key(header::LOCATION));
+        }
+    }
 }
