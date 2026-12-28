@@ -344,7 +344,7 @@ Room codes carry their home region. When `FLY_APP_NAME` is set and the region ap
 
 Each machine admits 32 concurrent sibling searches. Local and pinned requests bypass this limit. A search ends as soon as a peer finds the room. A miss requires every other machine that Fly DNS lists in the region to answer 404 or not accept either of two connection attempts within 500 ms. DNS keeps listing a machine for some seconds after it stops. A list containing only the current machine counts as a local lookup. This relies on DNS listing newly started peers promptly.
 
-Fly DNS can stall on a single host while the private network still works. If it takes longer than 2.25 seconds, the search uses the siblings from the last successful query, the first of which runs at startup. During such a stall, a room on a sibling that started since then is reported as missing.
+Fly DNS can stall on a single host while the private network still works. If it takes longer than 2.25 seconds, the search uses the siblings from the last successful query, the first of which runs at startup. The saved list can locate a room, but it may omit a machine that just started. A miss using that list returns 503 unless a fresh search confirms the result.
 
 An inconclusive search gets one retry after 100–200 ms within the original three-second deadline. If the deadline expires, the retry fails or all search slots are busy, the relay returns 503 before a WebSocket upgrade or HTTP lookup can report a missing room.
 

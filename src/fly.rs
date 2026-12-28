@@ -192,16 +192,20 @@ async fn discover(app: &App, code: &str) -> Lookup {
     // Fly DNS can stall on one host while the private network still works.
     // Two queries at the 1 s each seen in production must fit, or the saved
     // list would never update there.
+    let mut outcome = Ok(None);
     let siblings = match timeout(Duration::from_millis(2250), load_siblings(app)).await {
         Ok(result) => result?,
-        Err(_) => app.siblings.borrow().clone().ok_or(())?,
+        Err(_) => {
+            // The saved list may omit a sibling that just started.
+            outcome = Err(());
+            app.siblings.borrow().clone().ok_or(())?
+        }
     };
     let mut probes = siblings
         .iter()
         .map(|(id, ip)| ask(app, code, id, *ip))
         .collect::<FuturesUnordered<_>>();
     // Dropping the remaining futures cancels their pending TCP connections.
-    let mut outcome = Ok(None);
     while let Some(result) = probes.next().await {
         match result {
             Ok(Some(_)) => return result,
@@ -316,12 +320,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn silent_dns_falls_back_to_the_saved_siblings() {
+    async fn saved_siblings_can_find_rooms_but_cannot_confirm_misses() {
         let tcp = TcpListener::bind("[::1]:0").await.unwrap();
         let (_udp, app) = fixture(tcp.local_addr().unwrap().port()).await;
         assert_eq!(find(&app, "ABCDEF").await, Err(()));
         *app.siblings.borrow_mut() = Some(vec![]);
-        assert_eq!(find(&app, "ABCDEF").await, Ok(None));
+        assert_eq!(find(&app, "ABCDEF").await, Err(()));
 
         *app.siblings.borrow_mut() = Some(vec![
             ("two".into(), Some(Ipv6Addr::LOCALHOST)),
